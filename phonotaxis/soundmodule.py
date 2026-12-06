@@ -260,9 +260,12 @@ def create_player():
     """
     Instantiate and return the appropriate sound player based on config.SOUND_BACKEND.
 
-    Returns an AlsaPlayer if SOUND_BACKEND is 'alsa', otherwise a SoundPlayer.
+    Returns an AlsaPlayer if SOUND_BACKEND is 'alsa', a StreamingSoundPlayer
+    (one persistent stream; see soundengine.py) if it is 'stream', otherwise a
+    SoundPlayer.
     Config keys used: SOUND_BACKEND, SOUND_DEVICE, ALSA_DEVICE, ALSA_SAMPLERATE,
-    ALSA_PERIOD_SIZE.
+    ALSA_PERIOD_SIZE, STREAM_DEVICE, STREAM_SAMPLERATE, STREAM_BLOCKSIZE,
+    STREAM_LATENCY.
     """
     try:
         from phonotaxis import config
@@ -276,6 +279,13 @@ def create_player():
         samplerate = getattr(config, 'ALSA_SAMPLERATE', 384000)
         period_size = getattr(config, 'ALSA_PERIOD_SIZE', 1024)
         return AlsaPlayer(device=device, samplerate=samplerate, period_size=period_size)
+    elif backend == 'stream':
+        from .soundengine import StreamingSoundPlayer
+        return StreamingSoundPlayer(
+            samplerate=getattr(config, 'STREAM_SAMPLERATE', SAMPLERATE),
+            device=getattr(config, 'STREAM_DEVICE', getattr(config, 'SOUND_DEVICE', None)),
+            blocksize=getattr(config, 'STREAM_BLOCKSIZE', 256),
+            latency=getattr(config, 'STREAM_LATENCY', 'low'))
     else:
         player = SoundPlayer()
         device = getattr(config, 'SOUND_DEVICE', None)
