@@ -14,7 +14,7 @@ A paradigm is a standalone Python script containing a PyQt6 GUI that orchestrate
 5. [Defining GUI Parameters & Widgets](#defining-gui-parameters--widgets)
 6. [Setting Up Hardware & Video Interfaces](#setting-up-hardware--video-interfaces)
 7. [Managing Trials and the State Matrix](#managing-trials-and-the-state-matrix)
-8. [Integrating Custom Video/Analysis Workers](#integrating-custom-videoanalysis-workers)
+8. [Task Logic: Rules on the Video Stream](#task-logic-rules-on-the-video-stream)
 9. [Data Persistence & HDF5 Saving](#data-persistence--hdf5-saving)
 10. [Complete Annotated Example](#complete-annotated-example)
 
@@ -273,52 +273,69 @@ def prepare_next_trial(self, next_trial):
 
 ---
 
-## Integrating Custom Video/Analysis Workers
+## Task Logic: Rules on the Video Stream
 
-If your paradigm needs real-time analysis beyond basic dark-object tracking (e.g. kinematics extraction, zone dwell times, or custom filters), you can register custom workers to run in parallel with the multi-threaded video pipeline.
+Every `VideoThread` computes an `Observation` per frame:
+- position, orientation, area;
+- velocity, heading, angular velocity, all from the frames' capture times.
 
-Subscribing to `'contour_tracker'` routes tracking data directly to your worker. Use `latest_only=True` to prevent slow analysis algorithms from causing backpressure:
+Put the paradigm's rule (contingency, points, targets, dwell times) in a `TaskLogic`
+subclass. It runs on every observation, in order, on its own thread. It emits events for
+the state machine directly, without the GUI thread. See `docs/video_pipeline_guide.md`
+("Observations, Detectors, Task Logic and Events") for details.
+
+```python
+from phonotaxis.task import TaskLogic
+from phonotaxis.pipeline import Event, TaskOutput
+from phonotaxis.detectors import ThresholdDetector
+
+class RunTask(TaskLogic):
+    name = 'run'
+    def __init__(self):
+        super().__init__()
+        self.fast = ThresholdDetector('Fast', {'velocity': (200, None)}, min_dwell_s=0.5)
+    def declare_events(self):
+        return ['Fastin', 'Fastout']
+    def on_reset(self, trial=None):            # self.task.command('reset', trial=n)
+        self.fast.update(rearm=True)
+    def step(self, obs):                       # use obs.t_capture_s, never time.time()
+        events = self.fast.process(obs)
+        return TaskOutput(obs.frame_id, obs.t_capture_ns, events,
+                          vars={'velocity': obs.velocity})
+
+# __init__ (before video_thread.start()):
+self.task = RunTask()
+self.video_thread.add_task(self.task)
+self.router = videomodule.EventRouter(self.video_thread, inputs=['Fast'])
+self.router.connect_state_machine(self.controller.state_machine)
+video_event_offset = len(self.router.get_events())     # hardware events come after
+self.video_thread.task_updated.connect(self.update_plot)  # display only, at the display rate
+
+# prepare_next_trial:
+self.task.command('reset', trial=next_trial)
+```
+
+- **Use events, not GUI latches.** Don't call `state_machine.process_input` from a display
+  slot. Let the task (or a detector) emit the event.
+- **For the lowest event latency,** create the controller with
+  `SessionController(threaded=True)` (the state machine runs on its own thread), and use a
+  `StreamingSoundPlayer` for sounds.
+- **Saving:** pass the task in the `SaveData` containers if it has an `append_to_file`.
+  `video_thread` saves every event and each task's per-frame log under `/videoTracking`.
+
+### Asynchronous workers (advanced)
+
+`ProcessWorker`s on the `ResultBus` still work for analyses that should not run on every
+frame, e.g. slow ones with `latest_only=True`:
 
 ```python
 from phonotaxis.resultbus import SharedBuffer
 from phonotaxis.videoworkers import ProcessWorker
 
-# 1. Define a strategy callable class
-class KinematicsStrategy:
-    def __init__(self):
-        self.last_pos = None
-
-    def __call__(self, msg):
-        points = msg.data.get('points', ())
-        if not points or points[0] == (-1, -1):
-            return {'speed': 0.0}
-        
-        pos = points[0]
-        speed = 0.0
-        if self.last_pos is not None:
-            speed = float(np.linalg.norm(np.array(pos) - np.array(self.last_pos)))
-        
-        self.last_pos = pos
-        return {'speed': speed}
-
-# 2. Create the worker and register it in __init__
-self.kinematics_buffer = SharedBuffer(event=self.video_thread._result_ready_event)
-self.kinematics_worker = ProcessWorker(
-    strategy=KinematicsStrategy(),
-    result_buffer=self.kinematics_buffer,
-    name='kinematics',
-    bus=self.video_thread.result_bus,
-    subscribe_to='contour_tracker',
-    latest_only=True
-)
-self.video_thread.add_process_worker(self.kinematics_worker)
-```
-
-In your main thread (e.g., in a GUI update loop or during `process_results`), you can read the latest computed value:
-```python
-res = self.kinematics_buffer.try_read_result()
-if res is not None:
-    speed = res.data['speed']
+self.worker = ProcessWorker(strategy=MyStrategy(), result_buffer=SharedBuffer(),
+                            name='mine', bus=self.video_thread.result_bus,
+                            subscribe_to='contour_tracker', latest_only=True)
+self.video_thread.add_process_worker(self.worker)
 ```
 
 ---

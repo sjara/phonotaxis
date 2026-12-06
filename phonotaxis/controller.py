@@ -22,6 +22,7 @@ from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot, QTimer, Qt
 from PyQt6.QtWidgets import QWidget, QGroupBox, QLabel, QPushButton, QGridLayout
 from PyQt6.QtGui import QFont
 from phonotaxis.statemachine import StateMachine
+from phonotaxis.controlthread import ControlThread
 from phonotaxis.statematrix import StateMatrix
 from phonotaxis import config
 
@@ -50,6 +51,9 @@ class SessionController(QObject):
         polling_interval: Status update interval (seconds)
         create_gui: Whether to create GUI
         debug: Enable debug output for state machine event processing (default False)
+        threaded: Run the state machine (and its timers) on its own
+            ``ControlThread`` instead of the GUI thread (default False).  Events
+            then reach it without waiting for the GUI; see ``StateMachine.post_event``.
     
     Signals:
         status_update: Emitted when session status changes
@@ -73,7 +77,8 @@ class SessionController(QObject):
                  parent: Optional[QObject] = None,
                  polling_interval: float = DEFAULT_POLLING_INTERVAL,
                  create_gui: bool = True,
-                 debug: bool = False) -> None:
+                 debug: bool = False,
+                 threaded: bool = False) -> None:
         """
         Initialize the session controller.
         
@@ -114,15 +119,27 @@ class SessionController(QObject):
         self.events: List[int] = []
         self.next_states: List[int] = []
         self.trials: List[int] = []
+        # When each event happened at its source (perf_counter ns; -1 unknown),
+        # e.g. the capture time of the video frame, and how that was measured
+        # (a CaptureClock code for video events; -1 unknown).
+        self.source_timestamps: List[int] = []
+        self.source_clocks: List[int] = []
+        # One (time.time(), perf_counter_ns) pair taken at session start, to
+        # convert between the two clocks.
+        self.clock_pair: Optional[tuple] = None
         
         # State machine
         self.state_machine = StateMachine(debug=self.debug)
+        self.control_thread: Optional[ControlThread] = None
+        if threaded:
+            self.control_thread = ControlThread()
+            self.control_thread.adopt(self.state_machine)
         self.state_matrix = StateMatrix(inputs=[], outputs=[])
         self.set_state_matrix(self.state_matrix)
         
-        # Connect state machine signals
+        # Connect state machine signals (queued to this thread when threaded)
         self.state_machine.stateChanged.connect(self._on_state_changed)
-        self.state_machine.eventProcessed.connect(self._on_event_processed)
+        self.state_machine.eventLogged.connect(self._on_event_processed)
         
         # Timer for status updates
         self.timer_tick = QTimer(self)
@@ -211,6 +228,7 @@ class SessionController(QObject):
             # Initialize time tracking
             if self.current_time == 0.0:
                 self.start_time = time.time()
+                self.clock_pair = (time.time(), time.perf_counter_ns())
                 
             self.is_running = True
             
@@ -323,7 +341,8 @@ class SessionController(QObject):
             
         self._emit_status_update()
         
-    def _on_event_processed(self, event_index: int, timestamp: float, next_state: int) -> None:
+    def _on_event_processed(self, event_index: int, timestamp: float, next_state: int,
+                            source_time: Optional[int] = None, source_clock: int = -1) -> None:
         """
         Handle events from the state machine.
         
@@ -331,6 +350,8 @@ class SessionController(QObject):
             event_index: Index of the event that was processed
             timestamp: Timestamp when event was processed
             next_state: State that will be entered
+            source_time: when the event happened at its source (perf_counter ns), if known
+            source_clock: how source_time was measured (-1 unknown)
         """
         # Calculate relative time
         relative_time = timestamp - self.start_time if self.start_time > 0 else 0.0
@@ -341,6 +362,8 @@ class SessionController(QObject):
         self.events.append(event_index)
         self.next_states.append(next_state)
         self.trials.append(self.current_trial)
+        self.source_timestamps.append(-1 if source_time is None else int(source_time))
+        self.source_clocks.append(int(source_clock))
         
         self._emit_status_update()
         
@@ -390,7 +413,9 @@ class SessionController(QObject):
             'timestamp': self.timestamps,
             'event': self.events,
             'next_state': self.next_states,
-            'trial': self.trials
+            'trial': self.trials,
+            'source_timestamp': np.array(self.source_timestamps, dtype=np.int64),
+            't_capture_source': np.array(self.source_clocks, dtype=np.int8),
         })
         if use_names:
             dframe = self._add_event_str_columns(dframe)
@@ -435,7 +460,12 @@ class SessionController(QObject):
         
         Creates an '/events' group in the HDF5 file and saves all event data
         as separate datasets: 'timestamp' (float), 'event' (int), 'next_state' (int),
-        and 'trial' (int).
+        'trial' (int), 'source_timestamp' (int64: when the event happened at its
+        source, perf_counter ns, -1 unknown; e.g. the video frame's capture time)
+        and 't_capture_source' (int8: how source_timestamp was measured, a
+        CaptureClock code, -1 unknown).  Attributes 'clock_pair_time' and
+        'clock_pair_perf_counter_ns' convert between the two clocks:
+        ``time = clock_pair_time + (perf_ns - clock_pair_perf_counter_ns) / 1e9``.
         
         Args:
             h5file: Open HDF5 file handle (from h5py)
@@ -455,6 +485,10 @@ class SessionController(QObject):
             events_df = self.get_events()
             for colname, vals in events_df.items():
                 events_group.create_dataset(colname, data=np.array(vals))
+            if self.clock_pair is not None:
+                events_group.attrs['clock_pair_time'] = self.clock_pair[0]
+                events_group.attrs['clock_pair_perf_counter_ns'] = self.clock_pair[1]
+            events_group.attrs['session_start_time'] = self.start_time
             return events_group
             
         except Exception as e:
@@ -483,6 +517,14 @@ class SessionController(QObject):
             
         except Exception as e:
             self.log_message.emit(f'Error during cleanup: {str(e)}')
+        finally:
+            self.close_control_thread()
+
+    def close_control_thread(self) -> None:
+        """Bring the state machine back to this thread and stop the control thread (if threaded)."""
+        if self.control_thread is not None:
+            self.control_thread.release(self.state_machine)
+            self.control_thread = None
 
 
 class ControllerGUI(QGroupBox):

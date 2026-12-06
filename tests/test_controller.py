@@ -443,7 +443,7 @@ class TestGetEvents:
         
         assert isinstance(df, pd.DataFrame)
         assert len(df) == 0
-        assert list(df.columns) == ['timestamp', 'event', 'next_state', 'trial']
+        assert list(df.columns) == ['timestamp', 'event', 'next_state', 'trial', 'source_timestamp', 't_capture_source']
         
     def test_get_events_with_data(self, qapp, basic_state_matrix):
         """Test get_events with logged events."""

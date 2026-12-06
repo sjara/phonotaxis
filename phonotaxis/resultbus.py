@@ -18,14 +18,24 @@ class WorkerResult:
     Generic container for a worker's output.
 
     Attributes:
-        timestamp: Frame timestamp from the source capture.
+        timestamp: Wall-clock (``time.time()``) time at which the source frame
+              was captured.  Kept on the wall clock for saved data.
         data: Strategy-specific payload dict (e.g., processed_frame,
               points, contour, orientations for contour tracking).
         worker_name: Identifies the source worker for routing.
+        frame_id: Pipeline frame number assigned by the capture worker
+              (increases by one per captured frame).  None for results not
+              derived from a captured frame.
+        meta: Per-frame clock metadata from capture: ``t_capture_ns``,
+              ``t_capture_source`` (a ``timing.CaptureClock``), ``t_arrival_ns``,
+              ``hw_timestamp_ns``, ``camera_frame_id``.  Shared (not copied)
+              by results derived from the same frame; treat as read-only.
     """
     timestamp: float
     data: Dict[str, Any]
     worker_name: str
+    frame_id: Optional[int] = None
+    meta: Dict[str, Any] = field(default_factory=dict)
 
 
 class ResultRingBuffer:
@@ -41,9 +51,15 @@ class ResultRingBuffer:
         self._items_available = 0
         self._lock = threading.Lock()
         self._event = threading.Event()
+        #: Number of items overwritten before they were read.
+        self.dropped = 0
+
+    @property
+    def capacity(self) -> int:
+        return self._capacity
 
     def put_nowait(self, item: WorkerResult) -> bool:
-        """Write an item to the buffer. If full, overwrite the oldest item."""
+        """Write an item to the buffer. If full, overwrite the oldest item (counted in ``dropped``)."""
         with self._lock:
             self._buffer[self._write_idx] = item
             self._write_idx = (self._write_idx + 1) % self._capacity
@@ -52,6 +68,7 @@ class ResultRingBuffer:
                 self._items_available += 1
             else:
                 self._read_idx = (self._read_idx + 1) % self._capacity
+                self.dropped += 1
                 
             self._event.set()
         return True
@@ -108,7 +125,8 @@ class ResultBus:
 
     Publishers push WorkerResult objects; subscribers receive copies
     via bounded ResultRingBuffers. When a subscriber's buffer is full
-    the oldest item is silently overwritten (drop-oldest policy).
+    the oldest item is overwritten (drop-oldest policy) and counted in
+    that buffer's ``dropped`` attribute.
     """
 
     def __init__(self):
@@ -130,6 +148,11 @@ class ResultBus:
         with self._lock:
             self._subscribers.setdefault(worker_name, []).append(q)
         return q
+
+    def drop_counts(self) -> Dict[str, List[int]]:
+        """Overwritten-item counts of every subscription, by publisher name."""
+        with self._lock:
+            return {name: [q.dropped for q in subs] for name, subs in self._subscribers.items()}
 
     def publish(self, result: WorkerResult):
         """
