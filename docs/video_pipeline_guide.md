@@ -52,14 +52,18 @@ bus (`ResultBus`). The `VideoThread` becomes a thin Qt coordinator: it starts/st
 threads and drains result buffers to emit signals on the Qt thread, where they are safe to
 connect to GUI widgets.
 
-**Benchmarked results** (1440×1080, 210 FPS target):
+**Benchmarked results** (`devel/benchmark_videothread.py`, 210 FPS target, 5 s, no recording,
+latency = capture timestamp → `frame_processed` slot; measured 2026-12-03 on the rig PC):
 
-| Configuration | FPS | Drop Rate | Mean Latency | p95 Latency |
-|---|---|---|---|---|
-| Default (no paradigm) | ~206 | 0.17% | 2.30 ms | 2.90 ms |
-| With locomotion paradigm | ~200 | 0.16% | 3.25 ms | 3.87 ms |
+| Configuration | FPS processed | Drop Rate | Mean Latency | p95 | p99 |
+|---|---|---|---|---|---|
+| Default pipeline, synthetic 1440×1080 | 209.2 | 0.10% | 1.58 ms | 1.99 ms | 2.57 ms |
+| Locomotion paradigm, synthetic 1440×1080 | 206.1 | 0.29% | 2.88 ms | 3.38 ms | 6.87 ms |
+| Locomotion paradigm, real 210 FPS rodent video | 208.6 | 0.19% | 3.03 ms | 4.69 ms | 7.67 ms |
 
-Both figures are well within the single-frame interval of 4.76 ms at 210 FPS.
+Mean latency is within the 4.76 ms frame interval at 210 FPS. Recording adds encoder load:
+these runs exclude it because the NVIDIA driver was not loaded at the time of measurement
+(with software `libx264` at 1440×1080 the locomotion run measured 6.6 ms mean).
 
 ---
 
@@ -300,10 +304,17 @@ loco_worker = ProcessWorker(
 recording is active. It launches an `ffmpeg` subprocess on the first frame of each recording
 session (lazy initialization avoids blocking at startup).
 
-**GPU-accelerated by default**: `h264_nvenc` is attempted first, with automatic fallback to
-`libx264` if no NVIDIA encoder is available.
+**GPU-accelerated by default**: `h264_nvenc` is requested by default. `start_recording`
+probes the requested encoder once per process (`videoworkers.encoder_available`, ~30 ms test
+encode) and falls back to `libx264` if it cannot be opened — this catches both encoders missing
+from the ffmpeg build and NVENC without a working NVIDIA driver.
 
-Recording control is independent of the worker's `run()` loop:
+Recording control is independent of the worker's `run()` loop. Each `start_recording` call
+defines a session starting at that instant; `stop_recording` ends it. Frames are assigned to a
+session by their *capture* timestamp, so frames still queued from before `start_recording` are
+excluded and frames captured before `stop_recording` are still written. ffmpeg is opened and
+closed only on the record thread; a file is finalised shortly (`stop_grace`, 0.1 s) after
+`stop_recording`, and a new `start_recording` always starts a new file:
 ```python
 record_worker.start_recording('/path/to/video.mp4', fps=60, encoder='h264_nvenc')
 # ... experiment runs ...
@@ -339,7 +350,7 @@ record_worker.stop_recording()
 | `get_mask()` | Returns current mask dict or `None` |
 | `set_mode(mode)` | `'grayscale'` or `'binary'` |
 | `start_recording(filepath, fps, encoder)` | Begin recording |
-| `stop_recording()` | Stop recording and flush FFmpeg |
+| `stop_recording()` | End the current file; it is finalised on the record thread |
 | `add_process_worker(worker)` | Register a custom `ProcessWorker` |
 | `result_bus` | The shared `ResultBus` for wiring custom workers |
 | `cap` property | Returns the underlying `cv2.VideoCapture` (compat shim) |
@@ -659,12 +670,12 @@ session and leave it.
 ### FFmpeg encoder selection
 
 `RecordWorker.initialize_writer` accepts an `encoder` string:
-- `'h264_nvenc'` — NVIDIA GPU, fastest (default, auto-fallback to `libx264`).
+- `'h264_nvenc'` — NVIDIA GPU, fastest (default; falls back to `libx264` if the probe fails).
 - `'h264_vaapi'` — Intel/AMD GPU.
 - `'libx264'` — software CPU encoder, most compatible.
 
-Pass `encoder='libx264'` explicitly if you know no GPU is available to avoid the
-initial failed subprocess launch.
+The fallback is printed once (`[RecordWorker] Encoder 'h264_nvenc' is not usable on this
+machine; falling back to 'libx264'.`) — if you see it on the rig, check the NVIDIA driver.
 
 ### GIL and OpenCV
 

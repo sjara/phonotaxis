@@ -70,7 +70,7 @@ def main():
     parser.add_argument("--no-tracking", action="store_true", help="Disable contour tracking")
     parser.add_argument("--mode", type=str, choices=["grayscale", "binary"], default="grayscale", help="Video mode")
     parser.add_argument("--mask", type=str, choices=["none", "circular", "rectangular"], default="none", help="Region-of-interest mask shape")
-    parser.add_argument("--record", action="store_true", help="Enable video recording to /dev/null")
+    parser.add_argument("--record", action="store_true", help="Enable video recording (to a temporary file)")
     parser.add_argument("--encoder", type=str, default="libx264", help="Video encoder for recording")
     parser.add_argument("--paradigm", type=str, default=None, help="Name of paradigm module from ptparadigms to benchmark (e.g. locomotion_action_space)")
     parser.add_argument("--video", type=str, default=None, help="Path to an existing video file to use for benchmark")

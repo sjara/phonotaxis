@@ -77,6 +77,7 @@ import cv2
 import numpy as np
 import subprocess
 import threading
+from collections import deque
 from typing import Callable, List, Optional
 from .resultbus import WorkerResult, ResultBus, ResultRingBuffer, SharedBuffer
 
@@ -473,29 +474,117 @@ class ProcessWorker:
         self.running = False
 
 
+FALLBACK_ENCODER = 'libx264'
+_encoder_cache: dict = {}
+_encoder_cache_lock = threading.Lock()
+
+
+def encoder_available(encoder: str) -> bool:
+    """Return True if this machine's ffmpeg can actually open *encoder*.
+
+    Encodes three frames of a synthetic source to the null muxer (~30 ms) and
+    caches the answer per process.  This catches both encoders missing from the
+    ffmpeg build and hardware encoders with no usable device or driver (e.g.
+    ``h264_nvenc`` without ``libcuda``), which ``Popen`` alone cannot detect
+    because ffmpeg only fails after it has started.
+    """
+    with _encoder_cache_lock:
+        if encoder in _encoder_cache:
+            return _encoder_cache[encoder]
+    cmd = [
+        'ffmpeg', '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'color=c=gray:s=256x256:d=0.1',
+        '-frames:v', '3', '-pix_fmt', 'yuv420p', '-c:v', encoder,
+        '-f', 'null', '-',
+    ]
+    try:
+        ok = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    with _encoder_cache_lock:
+        _encoder_cache[encoder] = ok
+    return ok
+
+
+def resolve_encoder(encoder: str) -> str:
+    """Return *encoder* if usable, otherwise ``FALLBACK_ENCODER`` if that is usable."""
+    if encoder_available(encoder):
+        return encoder
+    if encoder != FALLBACK_ENCODER and encoder_available(FALLBACK_ENCODER):
+        print(f"[RecordWorker] Encoder '{encoder}' is not usable on this machine; "
+              f"falling back to '{FALLBACK_ENCODER}'.")
+        return FALLBACK_ENCODER
+    print(f"[RecordWorker] WARNING: neither '{encoder}' nor '{FALLBACK_ENCODER}' is usable "
+          f"(is ffmpeg installed?). Recording will fail.")
+    return encoder
+
+
+class _RecordingSession:
+    """One requested output file, bounded by capture timestamps [t_start, t_stop]."""
+    __slots__ = ('filepath', 'fps', 'encoder', 't_start', 't_stop', 'failed')
+
+    def __init__(self, filepath, fps, encoder, t_start):
+        self.filepath = filepath
+        self.fps = fps
+        self.encoder = encoder
+        self.t_start = t_start
+        self.t_stop: Optional[float] = None
+        self.failed = False
+
+
 class RecordWorker:
-    """Reads from a subscription queue, writes frames via FFMPEG subprocess."""
+    """Reads from a subscription queue, writes frames via FFMPEG subprocess.
+
+    Recording is requested with ``start_recording``/``stop_recording`` from any
+    thread, but the ffmpeg process is only ever opened, written and closed on
+    the record thread.  Each request becomes a session bounded by wall-clock
+    times; a frame is written to the session whose ``[t_start, t_stop]`` window
+    contains the frame's *capture* timestamp.  Consequently:
+
+    * frames still queued from before ``start_recording`` are not written;
+    * frames captured before ``stop_recording`` but still queued are written;
+    * a new ``start_recording`` (with or without a ``stop_recording``) closes
+      the previous file and opens a new one.
+
+    The current file is finalised once a frame past ``t_stop`` arrives, or when
+    the queue has been idle for ``stop_grace`` seconds after ``t_stop``, or when
+    the worker stops.
+    """
     def __init__(
         self,
         bus: ResultBus,
         subscribe_to: str,
         name: str = 'recorder',
-        queue_size: int = 128
+        queue_size: int = 128,
+        stop_grace: float = 0.1,
     ):
         self.name = name
         self.running: bool = True
-        self.recording: bool = False
+        self.stop_grace = stop_grace
         self._ffmpeg_process: Optional[subprocess.Popen] = None
         self._frame_size = None
         self.recorded_count: int = 0
-        
+
+        # Parameters of the most recent request (kept for introspection / write_frame)
         self.filepath: Optional[str] = None
         self.fps: float = 30.0
         self.encoder: str = 'h264_nvenc'
 
+        self._session_lock = threading.Lock()
+        self._pending = deque()  # requested sessions not yet opened (guarded by _session_lock)
+        self._last_requested: Optional[_RecordingSession] = None
+        self._current: Optional[_RecordingSession] = None  # record thread only
+
         self._subscription_queue = bus.subscribe(subscribe_to, maxsize=queue_size)
         self._thread_started = False
         self._thread_ident = None
+
+    @property
+    def recording(self) -> bool:
+        """True between ``start_recording`` and ``stop_recording``."""
+        s = self._last_requested
+        return s is not None and s.t_stop is None
 
     def initialize_writer(self, filepath, fps, frame_size, encoder='h264_nvenc'):
         self._frame_size = frame_size
@@ -523,14 +612,7 @@ class RecordWorker:
             )
         except Exception as e:
             print(f"Failed to start ffmpeg with {encoder}: {e}")
-            cmd[cmd.index(encoder)] = 'libx264'
-            try:
-                self._ffmpeg_process = subprocess.Popen(
-                    cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                )
-            except Exception as e:
-                print(f"Failed to start ffmpeg fallback: {e}")
-                self._ffmpeg_process = None
+            self._ffmpeg_process = None
 
     def release_writer(self):
         if self._thread_started and threading.get_ident() != self._thread_ident:
@@ -561,27 +643,92 @@ class RecordWorker:
                 pass
 
     def start_recording(self, filepath, fps, encoder='h264_nvenc'):
+        """Request a new output file starting now (closes any file in progress)."""
+        encoder = resolve_encoder(encoder)
+        now = time.time()
+        session = _RecordingSession(filepath, fps, encoder, now)
+        with self._session_lock:
+            prev = self._last_requested
+            if prev is not None and prev.t_stop is None:
+                prev.t_stop = now
+            self._pending.append(session)
+            self._last_requested = session
         self.filepath = filepath
         self.fps = fps
         self.encoder = encoder
-        self.recording = True
 
     def stop_recording(self):
-        self.recording = False
-        self.release_writer()
+        """End the current file at this instant; it is finalised on the record thread."""
+        with self._session_lock:
+            s = self._last_requested
+            if s is not None and s.t_stop is None:
+                s.t_stop = time.time()
 
-    def write_frame(self, timestamp, frame):
+    def write_frame(self, timestamp, frame) -> bool:
+        """Write one frame to the open ffmpeg process (opening it if needed).
+
+        Returns False if ffmpeg could not be started or the write failed; the
+        writer is then torn down and an error is printed once.
+        """
         if self._ffmpeg_process is None and self.filepath is not None:
             height, width = frame.shape[:2]
             self.initialize_writer(self.filepath, self.fps, (width, height), self.encoder)
+            if self._ffmpeg_process is None:
+                return False
             
         if self._ffmpeg_process is not None and self._ffmpeg_process.stdin is not None:
             try:
                 self._ffmpeg_process.stdin.write(frame.tobytes())
                 self.recorded_count += 1
+                return True
             except Exception as e:
-                print(f"Error writing to ffmpeg: {e}")
-                pass
+                rc = self._ffmpeg_process.poll() if hasattr(self._ffmpeg_process, 'poll') else None
+                print(f"Error writing to ffmpeg ({self.filepath}, exit code {rc}): {e}. "
+                      f"Recording to this file is aborted.")
+                self.terminate_writer()
+        return False
+
+    def _close_current(self):
+        self.release_writer()
+        self._current = None
+
+    def _open_next(self, timestamp) -> Optional[_RecordingSession]:
+        """Pop the pending session whose window contains *timestamp*, if any."""
+        with self._session_lock:
+            while self._pending:
+                s = self._pending[0]
+                if s.t_stop is not None and timestamp > s.t_stop:
+                    self._pending.popleft()  # ended before any frame reached it
+                    continue
+                if timestamp >= s.t_start:
+                    return self._pending.popleft()
+                return None
+        return None
+
+    def _handle(self, msg: Optional[WorkerResult]):
+        """Route one queued frame (or an idle tick if *msg* is None) to the right file."""
+        if msg is None:
+            cur = self._current
+            if cur is not None and cur.t_stop is not None and time.time() - cur.t_stop > self.stop_grace:
+                self._close_current()
+            return
+
+        ts = msg.timestamp
+        cur = self._current
+        if cur is not None and cur.t_stop is not None and ts > cur.t_stop:
+            self._close_current()
+            cur = None
+        if cur is None:
+            cur = self._open_next(ts)
+            if cur is None:
+                return
+            self._current = cur
+            self.filepath, self.fps, self.encoder = cur.filepath, cur.fps, cur.encoder
+        if cur.failed or ts < cur.t_start:
+            return
+        frame = msg.data.get('frame')
+        if frame is not None and not self.write_frame(ts, frame):
+            cur.failed = True
 
     def run(self):
         self._thread_started = True
@@ -591,14 +738,17 @@ class RecordWorker:
             while self.running:
                 try:
                     msg = self._subscription_queue.get(timeout=0.01)
-                    if self.recording:
-                        frame = msg.data.get('frame')
-                        if frame is not None:
-                            self.write_frame(msg.timestamp, frame)
                 except queue.Empty:
-                    continue
+                    msg = None
+                self._handle(msg)
+            # Capture has already stopped (sequential shutdown): flush what is queued.
+            while True:
+                try:
+                    self._handle(self._subscription_queue.get_nowait())
+                except queue.Empty:
+                    break
         finally:
-            self.release_writer()
+            self._close_current()
 
     def stop(self):
         self.running = False
