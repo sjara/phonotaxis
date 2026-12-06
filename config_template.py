@@ -14,6 +14,11 @@ CAMERA_LATENCY_OFFSET_MS = 0.0
 # pauses in the video/audio threads and off-thread destruction of Qt objects.
 GC_IN_GUI_THREAD = True
 
+# Run the state machine on its own thread (SessionController(threaded=True)) in
+# paradigms that read this flag: video/task events then reach it without waiting
+# for the GUI. Opt-in until the LED test confirms it on the rig.
+THREADED_STATE_MACHINE = False
+
 #HARDWARE_INTERFACE = 'arduino'  # Options: 'arduino', 'emulator'
 HARDWARE_INTERFACE = 'emulator'  # Options: 'arduino', 'emulator'
 
