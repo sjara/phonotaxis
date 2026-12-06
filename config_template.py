@@ -40,5 +40,16 @@ ALSA_DEVICE = 'hw:D10s,0'  # Use card name (e.g. hw:D10s,0) or index (e.g. hw:1,
 ALSA_SAMPLERATE = 384000  # Find possible sampling rates with `aplay -D hw:1,0 --dump-hw-params /dev/zero`
 ALSA_PERIOD_SIZE = 1024  # frames per period (controls latency)
 
+# For SOUND_BACKEND = 'stream' (StreamingSoundPlayer: one persistent stream,
+# needed for sound steering). All sounds must use STREAM_SAMPLERATE.
+STREAM_DEVICE = SOUND_DEVICE  # sounddevice id or name, e.g. 'hw:D10s,0'
+STREAM_SAMPLERATE = 192000
+STREAM_BLOCKSIZE = 128  # samples per block (latency vs CPU)
+# Output buffer in seconds. 'low' lets PortAudio choose (8-11 ms measured on an
+# onboard hw: device); an explicit value is much lower: 0.003 with 128-sample
+# blocks gave 2.8 ms callback->DAC and no underflows at 48 kHz. Check the
+# underflow count (player.underflow_count) on the rig before lowering it.
+STREAM_LATENCY = 0.003
+
 VIDEO_PATH = '/var/tmp/videophonotaxis/'
 DATA_PATH = '/var/tmp/dataphonotaxis/'
