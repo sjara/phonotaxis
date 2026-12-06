@@ -75,17 +75,65 @@ import time
 import queue
 import cv2
 import numpy as np
+import csv
+import os
 import subprocess
 import threading
+import warnings
+from collections import deque
 from typing import Callable, List, Optional
 from .resultbus import WorkerResult, ResultBus, ResultRingBuffer, SharedBuffer
 
-from .videosource import VideoSource
+from .videosource import VideoSource, FrameInfo
+from .timing import CaptureClock, CaptureTimer, FileClock, now_ns, probes
+
+
+def _frame_meta(info: FrameInfo, t_capture_ns: int, source: CaptureClock) -> dict:
+    """Per-frame clock metadata attached to every capture ``WorkerResult``."""
+    return {
+        't_capture_ns': t_capture_ns,
+        't_capture_source': int(source),
+        't_arrival_ns': info.t_arrival_ns,
+        'hw_timestamp_ns': info.hw_timestamp_ns,
+        'camera_frame_id': info.camera_frame_id,
+        'source_index': info.source_index,
+    }
+
+
+class _CameraDropCounter:
+    """Counts frames the camera produced but we never received (gaps in its frame counter)."""
+    def __init__(self):
+        self.dropped = 0
+        self.known = False      # True once the camera has reported frame ids
+        self._last = None
+
+    def update(self, camera_frame_id):
+        if camera_frame_id is None:
+            return
+        self.known = True
+        if self._last is not None:
+            gap = camera_frame_id - self._last - 1
+            if gap > 0:
+                self.dropped += gap
+        self._last = camera_frame_id
 
 
 class CaptureWorker:
-    """Reads frames from a VideoSource, publishes to ResultBus."""
-    def __init__(self, video_source: VideoSource, publish_to_bus: ResultBus, name: str = 'capture'):
+    """Reads frames from a VideoSource, publishes to ResultBus.
+
+    Every published frame carries a ``frame_id`` (0, 1, 2, ... per captured
+    frame) and clock metadata (see ``WorkerResult.meta``).  ``timestamp`` stays
+    the wall-clock time at which the frame arrived.  ``t_capture_ns`` uses the
+    camera's hardware timestamp when the source provides a valid one
+    (``CaptureClock.CAMERA``) and the host arrival time otherwise
+    (``CaptureClock.HOST``).
+
+    Args:
+        host_offset_ms: Latency subtracted from the arrival time for HOST
+            frames. Defaults to ``config.CAMERA_LATENCY_OFFSET_MS`` (or 0).
+    """
+    def __init__(self, video_source: VideoSource, publish_to_bus: ResultBus, name: str = 'capture',
+                 host_offset_ms: Optional[float] = None):
         self.video_source = video_source
         self.publish_to_bus = publish_to_bus
         self.name = name
@@ -94,6 +142,11 @@ class CaptureWorker:
         self.error_message: Optional[str] = None
         self.captured_count: int = 0
         self.capture_log = {}
+        self.next_frame_id: int = 0
+        self.clock = CaptureTimer(
+            host_offset_ns=None if host_offset_ms is None else int(host_offset_ms * 1e6),
+            name=name)
+        self.camera_drops = _CameraDropCounter()
         
         # Properties cached during run()
         self.fps: float = 0.0
@@ -116,16 +169,25 @@ class CaptureWorker:
         self.frame_height = self.video_source.frame_height
         self.ready_event.set()
 
+        expect_hw = bool(getattr(self.video_source, 'provides_hw_timestamps', False))
         try:
             while self.running:
-                ret, frame = self.video_source.read()
+                info = self.video_source.read_frame()
                 timestamp = time.time()
-                if ret:
+                if info.ok:
+                    frame_id = self.next_frame_id
+                    self.next_frame_id += 1
+                    probes.stamp('arrival', frame_id, info.t_arrival_ns)
                     self.captured_count += 1
                     self.capture_log[timestamp] = self.captured_count
-                    gray = self._ensure_grayscale(frame)
-                    
-                    result = WorkerResult(timestamp, {'frame': gray}, self.name)
+                    self.camera_drops.update(info.camera_frame_id)
+                    t_capture, source = self.clock.stamp(
+                        info.t_arrival_ns, info.hw_timestamp_ns, expect_hw)
+                    gray = self._ensure_grayscale(info.image)
+
+                    result = WorkerResult(timestamp, {'frame': gray}, self.name,
+                                          frame_id=frame_id,
+                                          meta=_frame_meta(info, t_capture, source))
                     self.publish_to_bus.publish(result)
                 else:
                     time.sleep(0.001)
@@ -160,7 +222,10 @@ class FileCaptureWorker:
         self.error_message: Optional[str] = None
         self.captured_count: int = 0
         self.capture_log = {}
-        
+        self.next_frame_id: int = 0
+        self.clock: Optional[FileClock] = None   # created in run(), once the file fps is known
+        self.camera_drops = _CameraDropCounter()  # never "known" for files
+
         self.fps = 30.0
         self.frame_width = 0
         self.frame_height = 0
@@ -191,6 +256,8 @@ class FileCaptureWorker:
 
         fps = self.fps_limit if self.fps_limit is not None else self.file_fps
         frame_interval = 1.0 / fps if fps > 0 else 0.0
+        # Deterministic capture clock at the file's own frame rate (not fps_limit).
+        self.clock = FileClock(self.file_fps)
         
         last_frame_time = time.time()
         
@@ -226,25 +293,32 @@ class FileCaptureWorker:
                     break
 
                 last_frame_time = time.time()
-                ret, frame = self.video_source.read()
-                
-                if not ret:
+                info = self.video_source.read_frame()
+
+                if not info.ok:
                     if self.loop:
                         if self.video_source.set_position(0):
-                            ret, frame = self.video_source.read()
-                            if not ret:
+                            info = self.video_source.read_frame()
+                            if not info.ok:
                                 break
                         else:
                             break
                     else:
                         break
+                frame = info.image
                         
+                frame_id = self.next_frame_id
+                self.next_frame_id += 1
+                probes.stamp('arrival', frame_id, info.t_arrival_ns)
                 self.captured_count += 1
                 timestamp = time.time()
                 self.capture_log[timestamp] = self.captured_count
                 gray = self._ensure_grayscale(frame)
-                
-                result = WorkerResult(timestamp, {'frame': gray}, self.name)
+                t_capture, source = self.clock.stamp(frame_id)
+
+                result = WorkerResult(timestamp, {'frame': gray}, self.name,
+                                      frame_id=frame_id,
+                                      meta=_frame_meta(info, t_capture, source))
                 self.publish_to_bus.publish(result)
         finally:
             self.video_source.release()
@@ -414,6 +488,8 @@ class ProcessWorker:
         self.running: bool = True
         self.is_processing: bool = False
         self.processed_count: int = 0
+        #: Inputs discarded unprocessed because a newer one was waiting (latest_only).
+        self.skipped_count: int = 0
         self.latest_only: bool = latest_only
         self.timing_history = {}
         self.data_history = {}
@@ -438,15 +514,18 @@ class ProcessWorker:
                 while True:
                     try:
                         msg = self._subscription_queue.get_nowait()
+                        self.skipped_count += 1
                     except queue.Empty:
                         break
 
             self.is_processing = True
             recv_time = time.time()
+            probes.stamp(f'{self.name}.start', msg.frame_id)
             try:
                 result_data = self.strategy(msg)
             finally:
                 self.is_processing = False
+            probes.stamp(f'{self.name}.end', msg.frame_id)
 
             timestamp = msg.timestamp
             emit_time = time.time()
@@ -461,6 +540,8 @@ class ProcessWorker:
                     timestamp=timestamp,
                     data=result_data,
                     worker_name=self.name,
+                    frame_id=msg.frame_id,
+                    meta=msg.meta,
                 )
                 self.result_buffer.try_write_result(result)
                 if self._publish_bus is not None:
@@ -473,29 +554,152 @@ class ProcessWorker:
         self.running = False
 
 
+FALLBACK_ENCODER = 'libx264'
+_encoder_cache: dict = {}
+_encoder_cache_lock = threading.Lock()
+
+
+def _blank(v):
+    return '' if v is None else v
+
+
+def encoder_available(encoder: str) -> bool:
+    """Return True if this machine's ffmpeg can actually open *encoder*.
+
+    Encodes three frames of a synthetic source to the null muxer (~30 ms) and
+    caches the answer per process.  This catches both encoders missing from the
+    ffmpeg build and hardware encoders with no usable device or driver (e.g.
+    ``h264_nvenc`` without ``libcuda``), which ``Popen`` alone cannot detect
+    because ffmpeg only fails after it has started.
+    """
+    with _encoder_cache_lock:
+        if encoder in _encoder_cache:
+            return _encoder_cache[encoder]
+    cmd = [
+        'ffmpeg', '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'color=c=gray:s=256x256:d=0.1',
+        '-frames:v', '3', '-pix_fmt', 'yuv420p', '-c:v', encoder,
+        '-f', 'null', '-',
+    ]
+    try:
+        ok = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    with _encoder_cache_lock:
+        _encoder_cache[encoder] = ok
+    return ok
+
+
+def resolve_encoder(encoder: str) -> str:
+    """Return *encoder* if usable, otherwise ``FALLBACK_ENCODER`` if that is usable."""
+    if encoder_available(encoder):
+        return encoder
+    if encoder != FALLBACK_ENCODER and encoder_available(FALLBACK_ENCODER):
+        print(f"[RecordWorker] Encoder '{encoder}' is not usable on this machine; "
+              f"falling back to '{FALLBACK_ENCODER}'.")
+        return FALLBACK_ENCODER
+    print(f"[RecordWorker] WARNING: neither '{encoder}' nor '{FALLBACK_ENCODER}' is usable "
+          f"(is ffmpeg installed?). Recording will fail.")
+    return encoder
+
+
+class _RecordingSession:
+    """One requested output file, bounded by capture timestamps [t_start, t_stop]."""
+    __slots__ = ('filepath', 'fps', 'encoder', 't_start', 't_stop', 'failed',
+                 'written', 'dropped', 'last_frame_id', 'sidecar_file', 'sidecar')
+
+    def __init__(self, filepath, fps, encoder, t_start):
+        self.filepath = filepath
+        self.fps = fps
+        self.encoder = encoder
+        self.t_start = t_start
+        self.t_stop: Optional[float] = None
+        self.failed = False
+        self.written = 0
+        self.dropped = 0              # gaps in frame_id between consecutive written frames
+        self.last_frame_id: Optional[int] = None
+        self.sidecar_file = None
+        self.sidecar = None
+
+
+SIDECAR_COLUMNS = ('frame_id', 'camera_frame_id', 't_capture_ns', 't_capture_source',
+                   't_arrival_ns', 'hw_timestamp_ns', 'wall_time')
+
+
+def sidecar_path(video_path: str) -> str:
+    """Path of the per-frame sidecar CSV written next to *video_path*."""
+    root, _ = os.path.splitext(video_path)
+    return root + '.frames.csv'
+
+
 class RecordWorker:
-    """Reads from a subscription queue, writes frames via FFMPEG subprocess."""
+    """Reads from a subscription queue, writes frames via FFMPEG subprocess.
+
+    Recording is requested with ``start_recording``/``stop_recording`` from any
+    thread, but the ffmpeg process is only ever opened, written and closed on
+    the record thread.  Each request becomes a session bounded by wall-clock
+    times; a frame is written to the session whose ``[t_start, t_stop]`` window
+    contains the frame's *capture* timestamp.  Consequently:
+
+    * frames still queued from before ``start_recording`` are not written;
+    * frames captured before ``stop_recording`` but still queued are written;
+    * a new ``start_recording`` (with or without a ``stop_recording``) closes
+      the previous file and opens a new one.
+
+    The current file is finalised once a frame past ``t_stop`` arrives, or when
+    the queue has been idle for ``stop_grace`` seconds after ``t_stop``, or when
+    the worker stops.
+
+    Next to each video a sidecar ``<video>.frames.csv`` lists every written
+    frame (``SIDECAR_COLUMNS``).  Frames lost before writing (subscription
+    queue overflow) show up as gaps in its ``frame_id`` column; they are
+    counted per file and in ``dropped_count``, and a warning is printed when a
+    file closes with drops.
+
+    The default queue holds 420 frames (2 s at 210 fps).  Memory is only used
+    when the encoder falls behind: about 1.5 MB per 1440x1080 frame, so up to
+    ~650 MB in the worst case.
+    """
     def __init__(
         self,
         bus: ResultBus,
         subscribe_to: str,
         name: str = 'recorder',
-        queue_size: int = 128
+        queue_size: int = 420,
+        stop_grace: float = 0.1,
+        write_sidecar: bool = True,
     ):
         self.name = name
         self.running: bool = True
-        self.recording: bool = False
+        self.stop_grace = stop_grace
         self._ffmpeg_process: Optional[subprocess.Popen] = None
         self._frame_size = None
         self.recorded_count: int = 0
-        
+        self.dropped_count: int = 0
+        self.write_sidecar = write_sidecar
+        #: (filepath, frames written, frames dropped) for every finished file.
+        self.finished_files: List[tuple] = []
+
+        # Parameters of the most recent request (kept for introspection / write_frame)
         self.filepath: Optional[str] = None
         self.fps: float = 30.0
         self.encoder: str = 'h264_nvenc'
 
+        self._session_lock = threading.Lock()
+        self._pending = deque()  # requested sessions not yet opened (guarded by _session_lock)
+        self._last_requested: Optional[_RecordingSession] = None
+        self._current: Optional[_RecordingSession] = None  # record thread only
+
         self._subscription_queue = bus.subscribe(subscribe_to, maxsize=queue_size)
         self._thread_started = False
         self._thread_ident = None
+
+    @property
+    def recording(self) -> bool:
+        """True between ``start_recording`` and ``stop_recording``."""
+        s = self._last_requested
+        return s is not None and s.t_stop is None
 
     def initialize_writer(self, filepath, fps, frame_size, encoder='h264_nvenc'):
         self._frame_size = frame_size
@@ -523,14 +727,7 @@ class RecordWorker:
             )
         except Exception as e:
             print(f"Failed to start ffmpeg with {encoder}: {e}")
-            cmd[cmd.index(encoder)] = 'libx264'
-            try:
-                self._ffmpeg_process = subprocess.Popen(
-                    cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                )
-            except Exception as e:
-                print(f"Failed to start ffmpeg fallback: {e}")
-                self._ffmpeg_process = None
+            self._ffmpeg_process = None
 
     def release_writer(self):
         if self._thread_started and threading.get_ident() != self._thread_ident:
@@ -561,27 +758,142 @@ class RecordWorker:
                 pass
 
     def start_recording(self, filepath, fps, encoder='h264_nvenc'):
+        """Request a new output file starting now (closes any file in progress)."""
+        encoder = resolve_encoder(encoder)
+        now = time.time()
+        session = _RecordingSession(filepath, fps, encoder, now)
+        with self._session_lock:
+            prev = self._last_requested
+            if prev is not None and prev.t_stop is None:
+                prev.t_stop = now
+            self._pending.append(session)
+            self._last_requested = session
         self.filepath = filepath
         self.fps = fps
         self.encoder = encoder
-        self.recording = True
 
     def stop_recording(self):
-        self.recording = False
-        self.release_writer()
+        """End the current file at this instant; it is finalised on the record thread."""
+        with self._session_lock:
+            s = self._last_requested
+            if s is not None and s.t_stop is None:
+                s.t_stop = time.time()
 
-    def write_frame(self, timestamp, frame):
+    def write_frame(self, timestamp, frame) -> bool:
+        """Write one frame to the open ffmpeg process (opening it if needed).
+
+        Returns False if ffmpeg could not be started or the write failed; the
+        writer is then torn down and an error is printed once.
+        """
         if self._ffmpeg_process is None and self.filepath is not None:
             height, width = frame.shape[:2]
             self.initialize_writer(self.filepath, self.fps, (width, height), self.encoder)
+            if self._ffmpeg_process is None:
+                return False
             
         if self._ffmpeg_process is not None and self._ffmpeg_process.stdin is not None:
             try:
                 self._ffmpeg_process.stdin.write(frame.tobytes())
                 self.recorded_count += 1
+                return True
             except Exception as e:
-                print(f"Error writing to ffmpeg: {e}")
-                pass
+                rc = self._ffmpeg_process.poll() if hasattr(self._ffmpeg_process, 'poll') else None
+                print(f"Error writing to ffmpeg ({self.filepath}, exit code {rc}): {e}. "
+                      f"Recording to this file is aborted.")
+                self.terminate_writer()
+        return False
+
+    def _open_sidecar(self, cur: _RecordingSession):
+        if not self.write_sidecar:
+            return
+        try:
+            cur.sidecar_file = open(sidecar_path(cur.filepath), 'w', newline='')
+            cur.sidecar = csv.writer(cur.sidecar_file)
+            cur.sidecar.writerow(SIDECAR_COLUMNS)
+        except OSError as e:
+            print(f"[RecordWorker] Could not open sidecar for {cur.filepath}: {e}")
+            cur.sidecar_file = cur.sidecar = None
+
+    def _write_sidecar_row(self, cur: _RecordingSession, msg: WorkerResult):
+        if cur.sidecar is None:
+            return
+        m = msg.meta
+        cur.sidecar.writerow((
+            '' if msg.frame_id is None else msg.frame_id,
+            _blank(m.get('camera_frame_id')), _blank(m.get('t_capture_ns')),
+            _blank(m.get('t_capture_source')), _blank(m.get('t_arrival_ns')),
+            _blank(m.get('hw_timestamp_ns')), repr(msg.timestamp),
+        ))
+
+    def _close_current(self):
+        self.release_writer()
+        cur = self._current
+        if cur is not None:
+            if cur.sidecar_file is not None:
+                try:
+                    cur.sidecar_file.close()
+                except OSError:
+                    pass
+                cur.sidecar_file = cur.sidecar = None
+            self.finished_files.append((cur.filepath, cur.written, cur.dropped))
+            if cur.dropped:
+                msg = (f"[RecordWorker] {cur.filepath}: {cur.dropped} frame(s) dropped before "
+                       f"writing ({cur.written} written). See the frame_id gaps in "
+                       f"{sidecar_path(cur.filepath)}.")
+                print(msg)
+                warnings.warn(msg, RuntimeWarning, stacklevel=2)
+        self._current = None
+
+    def _open_next(self, timestamp) -> Optional[_RecordingSession]:
+        """Pop the pending session whose window contains *timestamp*, if any."""
+        with self._session_lock:
+            while self._pending:
+                s = self._pending[0]
+                if s.t_stop is not None and timestamp > s.t_stop:
+                    self._pending.popleft()  # ended before any frame reached it
+                    continue
+                if timestamp >= s.t_start:
+                    return self._pending.popleft()
+                return None
+        return None
+
+    def _handle(self, msg: Optional[WorkerResult]):
+        """Route one queued frame (or an idle tick if *msg* is None) to the right file."""
+        if msg is None:
+            cur = self._current
+            if cur is not None and cur.t_stop is not None and time.time() - cur.t_stop > self.stop_grace:
+                self._close_current()
+            return
+
+        ts = msg.timestamp
+        cur = self._current
+        if cur is not None and cur.t_stop is not None and ts > cur.t_stop:
+            self._close_current()
+            cur = None
+        if cur is None:
+            cur = self._open_next(ts)
+            if cur is None:
+                return
+            self._current = cur
+            self.filepath, self.fps, self.encoder = cur.filepath, cur.fps, cur.encoder
+            self._open_sidecar(cur)
+        if cur.failed or ts < cur.t_start:
+            return
+        frame = msg.data.get('frame')
+        if frame is None:
+            return
+        if not self.write_frame(ts, frame):
+            cur.failed = True
+            return
+        cur.written += 1
+        fid = msg.frame_id
+        if fid is not None:
+            if cur.last_frame_id is not None and fid > cur.last_frame_id + 1:
+                gap = fid - cur.last_frame_id - 1
+                cur.dropped += gap
+                self.dropped_count += gap
+            cur.last_frame_id = fid
+        self._write_sidecar_row(cur, msg)
 
     def run(self):
         self._thread_started = True
@@ -591,14 +903,17 @@ class RecordWorker:
             while self.running:
                 try:
                     msg = self._subscription_queue.get(timeout=0.01)
-                    if self.recording:
-                        frame = msg.data.get('frame')
-                        if frame is not None:
-                            self.write_frame(msg.timestamp, frame)
                 except queue.Empty:
-                    continue
+                    msg = None
+                self._handle(msg)
+            # Capture has already stopped (sequential shutdown): flush what is queued.
+            while True:
+                try:
+                    self._handle(self._subscription_queue.get_nowait())
+                except queue.Empty:
+                    break
         finally:
-            self.release_writer()
+            self._close_current()
 
     def stop(self):
         self.running = False

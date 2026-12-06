@@ -36,6 +36,8 @@ import numpy as np
 from PyQt6 import QtCore
 from typing import Dict, Optional, Any
 
+from .timing import probes
+
 
 PREFIX = " StateMachine:"
 
@@ -568,7 +570,8 @@ class StateMachine(QtCore.QObject):
         """
         if not self.is_active:
             return
-            
+        probes.stamp('statemachine.input')
+
         if not self.is_configured():
             raise RuntimeError("State machine is not configured")
             
