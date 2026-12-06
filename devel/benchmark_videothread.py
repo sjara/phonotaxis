@@ -74,8 +74,7 @@ def main():
     parser.add_argument("--encoder", type=str, default="libx264", help="Video encoder for recording")
     parser.add_argument("--paradigm", type=str, default=None, help="Name of paradigm module from ptparadigms to benchmark (e.g. locomotion_action_space)")
     parser.add_argument("--video", type=str, default=None, help="Path to an existing video file to use for benchmark")
-    parser.add_argument("--output-data", type=str, default="tests/benchmark_data.csv", help="Path to write the ProcessWorker data output CSV")
-    parser.add_argument("--output-timing", type=str, default="tests/benchmark_timing.csv", help="Path to write the worker timing log CSV")
+    parser.add_argument("--output-data", type=str, default="tests/benchmark_data.csv", help="Path to write the main chain's frame log as CSV ('' to skip)")
     parser.add_argument("--gui-load", type=float, default=0.0, metavar="MS",
                         help="Block the GUI thread for MS ms at random intervals (mean 200 ms) to show its effect on the tail")
     parser.add_argument("--no-probes", action="store_true", help="Disable the per-hop latency probes")
@@ -298,7 +297,7 @@ def main():
         elapsed_actual = end_time - start_time
         
         captured_count = vt.capture_worker.captured_count
-        processed_count = len(timestamps_received)
+        processed_count = vt.chain.processed          # every frame the main chain processed
         dropped_count = max(0, captured_count - processed_count)
         drop_rate = (dropped_count / captured_count * 100.0) if captured_count > 0 else 0.0
         
@@ -309,62 +308,19 @@ def main():
         if args.record:
             vt.stop_recording()
             
-        # Write CSV outputs if requested
-        all_timestamps = set()
-        for w in vt.process_workers:
-            all_timestamps.update(w.timing_history.keys())
-        sorted_timestamps = sorted(list(all_timestamps))
-        
-        capture_log = getattr(vt.capture_worker, 'capture_log', {})
-        
-        if args.output_timing and sorted_timestamps:
-            print(f"\nWriting timing log to {args.output_timing}...")
-            import csv
-            try:
-                with open(args.output_timing, mode='w', newline='') as f:
-                    writer = csv.writer(f)
-                    header = ['captured_timestamp', 'frame_number'] + [f"{w.name}_recv_emit" for w in vt.process_workers]
-                    writer.writerow(header)
-                    for t in sorted_timestamps:
-                        frame_num = capture_log.get(t, "")
-                        row = [t, frame_num]
-                        for w in vt.process_workers:
-                            val = w.timing_history.get(t, (None, None))
-                            row.append(str(val))
-                        writer.writerow(row)
-                print("Timing log written successfully.")
-            except Exception as e:
-                print(f"Error writing timing log: {e}")
-                
-        if args.output_data and sorted_timestamps:
-            print(f"Writing data output to {args.output_data}...")
-            import csv
-            all_keys = set()
-            for w in vt.process_workers:
-                for t in sorted_timestamps:
-                    if t in w.data_history:
-                        all_keys.update(w.data_history[t].keys())
-            sorted_keys = sorted(list(all_keys))
-            
-            try:
+        # Write the main chain's frame log (one row per processed frame)
+        if args.output_data:
+            cols = vt.frame_log.arrays()
+            if cols:
+                import csv
+                names = sorted(cols)
                 with open(args.output_data, mode='w', newline='') as f:
                     writer = csv.writer(f)
-                    header = ['captured_timestamp', 'frame_number'] + sorted_keys
-                    writer.writerow(header)
-                    for t in sorted_timestamps:
-                        frame_num = capture_log.get(t, "")
-                        row = [t, frame_num]
-                        merged_data = {}
-                        for w in vt.process_workers:
-                            if t in w.data_history:
-                                merged_data.update(w.data_history[t])
-                        for key in sorted_keys:
-                            row.append(merged_data.get(key, ""))
+                    writer.writerow(names)
+                    for row in zip(*(cols[k] for k in names)):
                         writer.writerow(row)
-                print("Data output written successfully.")
-            except Exception as e:
-                print(f"Error writing data output: {e}")
-            
+                print(f"Frame log written to {args.output_data} ({len(cols['frame_id'])} rows)")
+
         # Print results
         print("\n" + "="*50)
         print("                 BENCHMARK RESULTS")
@@ -384,7 +340,16 @@ def main():
         print(f"      Processed:    {captured_count} frames ({capture_fps:.2f} fps)")
         print(f"      Dropped:      0 frames (0.00%)")
         
-        # 2. Process Workers
+        # 2. Main chain
+        ch = vt.chain
+        ch_fps = ch.processed / elapsed_actual if elapsed_actual > 0 else 0.0
+        print(f"  - main chain ({', '.join(m.name for m in ch.modules)}):")
+        print(f"      Processed:    {ch.processed} frames ({ch_fps:.2f} fps)")
+        print(f"      Skipped:      {ch.skipped} frames (newer frame waiting)")
+        print(f"      Budget:       {ch.budget_ns / 1e6 if ch.budget_ns else float('nan'):.2f} ms, exceeded {ch.budget_exceeded}x")
+        print(f"      Step means:   {ch.step_summary()} ms")
+
+        # 3. Additional (asynchronous) process workers
         for worker in vt.process_workers:
             w_processed = getattr(worker, 'processed_count', 0)
             w_dropped = max(0, captured_count - w_processed)
@@ -432,7 +397,8 @@ def main():
             lat_p99 = np.percentile(latencies, 99)
             
             print("-" * 50)
-            print("LATENCY (from capture to display/callback):")
+            print(f"LATENCY (capture to frame_processed slot; the display runs at {vt.display_fps:.0f} Hz,"
+                  f" so this includes up to {1000 / vt.display_fps:.1f} ms of display wait):")
             print(f"  Mean:             {lat_mean:.2f} ms")
             print(f"  Std Dev:          {lat_std:.2f} ms")
             print(f"  Min / Max:        {lat_min:.2f} / {lat_max:.2f} ms")
@@ -444,14 +410,14 @@ def main():
             print("\nNo frames were successfully processed.")
 
         if probes.enabled:
-            first = vt.process_workers[0].name if vt.process_workers else None
-            chain = ['arrival'] + ([f'{first}.start', f'{first}.end'] if first else []) + ['emit', 'slot']
+            first = vt.chain.name
+            chain = ['arrival', f'{first}.start', f'{first}.end', 'emit', 'slot']
             print("-" * 50)
             print("PER-HOP LATENCY (ms; probes, perf_counter clock):")
             print(f"  {'hop':46s} {'n':>6s} {'mean':>7s} {'p50':>7s} {'p95':>7s} {'p99':>7s} {'max':>7s}")
             hops = probes.hops(chain)
             if first:
-                for a, b in (('arrival', f'{first}.end'), (f'{first}.end', 'slot')):
+                for a, b in (('arrival', f'{first}.end'), (f'{first}.end', 'emit')):
                     hops[f'{a}->{b}'] = probes.hops([a, b])[f'{a}->{b}']
             hops[f'{chain[0]}->{chain[-1]} (total)'] = probes.hops([chain[0], chain[-1]])[f'{chain[0]}->{chain[-1]}']
             for name, v in hops.items():
@@ -472,7 +438,10 @@ def main():
             margin = 0.95  # 5% tolerance
             if process_fps >= target_fps * margin and drop_rate <= 1.0:
                 print(f"\n[SUCCESS] Pipeline successfully handled {args.fps} FPS target!")
-                print(f"  Mean Latency: {np.mean(latencies):.2f} ms (< 1 frame interval of {1000.0/args.fps:.2f} ms)")
+                main_lat = probes.hops(['arrival', f'{vt.chain.name}.end']).get(f'arrival->{vt.chain.name}.end') if probes.enabled else None
+                if main_lat is not None and len(main_lat):
+                    print(f"  Capture -> main chain done: mean {np.mean(main_lat):.2f} ms, p99 {np.percentile(main_lat, 99):.2f} ms"
+                          f" (frame interval {1000.0/args.fps:.2f} ms)")
             else:
                 print(f"\n[WARNING] Pipeline struggled to maintain the {args.fps} FPS target.")
                 print(f"  Achieved process rate: {process_fps:.2f} FPS")

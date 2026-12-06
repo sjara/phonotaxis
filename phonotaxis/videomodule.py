@@ -12,6 +12,8 @@ from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtCore import QThread, pyqtSignal, Qt, QObject
 import threading
 from .videoworkers import CaptureWorker, ProcessWorker, RecordWorker, ContourTracker, FileCaptureWorker
+from .pipeline import FrameLog, MainChain
+from .modules import Tracker
 from .resultbus import ResultBus, WorkerResult, SharedBuffer
 from .videosource import VideoSource, CV2VideoSource
 from .timing import probes
@@ -25,18 +27,27 @@ DEFAULT_MINIMUM_AREA = 4000  # Minimum area of the largest contour to consider i
 
 class VideoThread(QThread):
     """
-    A QThread subclass for handling video capture and processing in a separate thread.
-    This prevents the GUI from freezing during video operations.
+    Qt coordinator of the video pipeline for one camera.
+
+    It owns the capture worker, the ``MainChain`` (tracker inline, on its own
+    thread), the recorder, the frame log, optional extra ``ProcessWorker``s,
+    and a throttled display: at ``display_fps`` (default 60 Hz) it emits the
+    newest processed frame on ``frame_processed``.  The display can never build
+    up a backlog in the Qt queue, and the pipeline never waits for the GUI.
+
+    Every processed frame is logged in ``frame_log`` (ids, clocks, step times,
+    tracker output), which ``append_to_file`` saves.
 
     Signals:
         camera_error_signal (str): Emitted when there is an error with the camera.
-        frame_processed (float, np.ndarray, tuple): Emits the timestamp, processed frame,
-                                                    and (x,y) of points of interest.
+        frame_processed (float, np.ndarray, tuple, object): wall-clock timestamp,
+            display frame, tracked points and contour of the newest frame.
     """
     camera_error_signal = pyqtSignal(str)
     frame_processed = pyqtSignal(float, np.ndarray, tuple, object) # Emits timestamp, frame, points, and contour
 
-    def __init__(self, camera_index=0, mode='grayscale', tracking=False, debug=False, fps_limit=None, loop=False, start_paused=False):
+    def __init__(self, camera_index=0, mode='grayscale', tracking=False, debug=False, fps_limit=None,
+                 loop=False, start_paused=False, replay=False, display_fps=60.0, merge_plan=None):
         """
         Args:
             camera_index (int or str or VideoSource): Index of the camera, path to a video file, or a VideoSource.
@@ -47,11 +58,18 @@ class VideoThread(QThread):
             fps_limit (float, optional): Maximum frame rate for file playback.
             loop (bool): Whether to loop video file playback.
             start_paused (bool): Whether to start paused (for file playback).
+            replay (bool): Process every frame of a file in order, as fast as
+                possible (deterministic offline analysis; see ``ReplaySource``).
+            display_fps (float): Rate of ``frame_processed`` signals.
+            merge_plan (dict, optional): Replay only: latest-value pairings
+                recorded in a previous frame log (``pipeline.merge_plan_from_log``).
         """
         super().__init__()
         self.camera_index = camera_index
         self.fps_limit = fps_limit
         self.loop = loop
+        self.replay = replay
+        self.display_fps = display_fps
         self._run_flag = True
         self.fps = None
         self._mode = mode
@@ -61,56 +79,40 @@ class VideoThread(QThread):
         self.threshold = DEFAULT_BLACK_THRESHOLD  # Default threshold for detecting dark objects
         self.minarea = DEFAULT_MINIMUM_AREA  # Default minimum area of object to track
         self._paused = start_paused  # Start paused state
-
-        # Store tracking
-        self.timestamps = []
-        self.frame_ids = []          # pipeline frame_id of each stored sample
-        self.t_capture_ns = []       # capture time (now_ns clock) of each stored sample
-        self.t_capture_source = []   # timing.CaptureClock code of each stored sample
-        self.points = []  # List where each element is a list of (x,y) coordinates for one point across time
-
         self.debug = debug
-        
+
         # Setup VideoSource
         if isinstance(self.camera_index, VideoSource):
             self.video_source = self.camera_index
         else:
             self.video_source = CV2VideoSource(self.camera_index)
+        is_file = isinstance(self.camera_index, str) or replay or \
+            isinstance(getattr(self.video_source, 'target', None), str)
 
-        # Setup buffers and workers
-        self._result_ready_event = threading.Event()
-        self.result_buffer = SharedBuffer(event=self._result_ready_event)
-        
-        # Create inter-worker communication bus
         self.result_bus = ResultBus()
-        
-        self.process_workers = []
-        
-        # Setup contour-tracking strategy and primary worker
-        self.contour_tracker = ContourTracker(
-            self.threshold, self.minarea, tracking=self.tracking
-        )
+        self._result_ready_event = threading.Event()
+        self.process_workers = []   # additional (asynchronous) ProcessWorkers
+
+        # Main chain: tracker inline
+        self.contour_tracker = ContourTracker(self.threshold, self.minarea, tracking=self.tracking)
         self.contour_tracker.mode = self._mode
-        
-        primary_worker = ProcessWorker(
-            strategy=self.contour_tracker,
-            result_buffer=self.result_buffer,
-            name='contour_tracker',
-            bus=self.result_bus,
-            subscribe_to='capture',
-            publish_to_bus=self.result_bus,
-        )
-        self.process_workers.append(primary_worker)
-        
+        self.tracker_module = Tracker(self.contour_tracker, name='contour_tracker')
+        self.frame_log = FrameLog()
+        self._chain_sub = self.result_bus.subscribe('capture', maxsize=2)
+        self.chain = MainChain(self._chain_sub, name='main', mode='replay' if replay else 'live',
+                               frame_log=self.frame_log, merge_plan=merge_plan)
+        self.chain.add(self.tracker_module)
+        self.chain.add_sink(self._publish_tracker_result)
+
         # Setup record worker
         self.record_worker = RecordWorker(bus=self.result_bus, subscribe_to='capture')
-        
+
         # Setup capture worker
-        if isinstance(self.camera_index, str):
+        if is_file:
             self.capture_worker = FileCaptureWorker(
                 video_source=self.video_source,
                 publish_to_bus=self.result_bus,
-                fps_limit=self.fps_limit,
+                fps_limit=None if replay else self.fps_limit,
                 loop=self.loop,
                 paused=self._paused
             )
@@ -119,18 +121,41 @@ class VideoThread(QThread):
                 video_source=self.video_source,
                 publish_to_bus=self.result_bus
             )
-        
-        # We will keep track of threads here
+
         self._capture_thread = None
         self._process_threads = []
         self._record_thread = None
 
+    # -- main-chain wiring -----------------------------------------------------
+
+    def _publish_tracker_result(self, packet):
+        """Sink: republish the tracker output on the ResultBus for ProcessWorkers."""
+        out = packet.results.get(self.tracker_module.name)
+        if out is None:
+            return
+        f = packet.frame
+        self.result_bus.publish(WorkerResult(
+            f.wall_time, out, self.tracker_module.name, frame_id=f.frame_id,
+            meta={'t_capture_ns': f.t_capture_ns, 't_capture_source': f.t_capture_source,
+                  't_arrival_ns': f.t_arrival_ns, 'camera_frame_id': f.camera_frame_id,
+                  'hw_timestamp_ns': f.hw_timestamp_ns}))
+
+    def _update_tracker(self, **params):
+        """Apply now if the chain is not running, else at the next frame boundary."""
+        if self.chain.running:
+            self.chain.update(self.tracker_module.name, **params)
+        else:
+            self.tracker_module.update(**params)
+
+    def add_module(self, module):
+        """Add an inline module to the main chain (after the tracker)."""
+        return self.chain.add(module)
+
+    # -- parameters ----------------------------------------------------------
 
     @property
     def mask_coords(self):
-        if hasattr(self, 'contour_tracker'):
-            return self.contour_tracker.mask_coords
-        return None
+        return self.contour_tracker.mask_coords
 
     @property
     def paused(self) -> bool:
@@ -146,25 +171,20 @@ class VideoThread(QThread):
 
     @property
     def mask_enabled(self):
-        if hasattr(self, 'contour_tracker'):
-            return self.contour_tracker.mask_enabled
-        return False
+        return self.contour_tracker.mask_enabled
 
     def set_threshold(self, threshold):
         self.threshold = threshold
-        if hasattr(self, 'contour_tracker'):
-            self.contour_tracker.threshold = threshold
-        
+        self._update_tracker(threshold=threshold)
+
     def set_minarea(self, minarea):
         self.minarea = minarea
-        if hasattr(self, 'contour_tracker'):
-            self.contour_tracker.minarea = minarea
+        self._update_tracker(minarea=minarea)
 
     def set_circular_mask(self, coords):
         if len(coords) != 3:
             raise ValueError("Circular mask requires exactly 3 coordinates: [center_x, center_y, radius]")
-        if hasattr(self, 'contour_tracker'):
-            self.contour_tracker.set_circular_mask(coords)
+        self._update_tracker(mask=('circular', list(coords)))
         if self.debug:
             center_x, center_y, radius = coords
             print(f"Circular MASK set: center ({center_x}, {center_y}), radius {radius}")
@@ -172,8 +192,7 @@ class VideoThread(QThread):
     def set_rectangular_mask(self, coords):
         if len(coords) != 4:
             raise ValueError("Rectangular mask requires exactly 4 coordinates: [x1, y1, x2, y2]")
-        if hasattr(self, 'contour_tracker'):
-            self.contour_tracker.set_rectangular_mask(coords)
+        self._update_tracker(mask=('rectangular', list(coords)))
         if self.debug:
             x1, y1, x2, y2 = coords
             print(f"Rectangular MASK set: ({x1}, {y1}) to ({x2}, {y2})")
@@ -188,41 +207,23 @@ class VideoThread(QThread):
         self.set_rectangular_mask([x1, y1, x2, y2])
 
     def disable_mask(self):
-        if hasattr(self, 'contour_tracker'):
-            self.contour_tracker.disable_mask()
+        self._update_tracker(mask=None)
         if self.debug:
             print("MASK masking disabled")
 
     def get_mask(self):
-        if not hasattr(self, 'contour_tracker'):
-            return None
         ct = self.contour_tracker
         if not ct.mask_enabled or ct.mask_coords is None:
             return None
-        
         if len(ct.mask_coords) == 3:
             center_x, center_y, radius = ct.mask_coords
-            return {
-                'type': 'circular',
-                'coords': ct.mask_coords,
-                'center_x': center_x,
-                'center_y': center_y,
-                'radius': radius,
-                'enabled': ct.mask_enabled
-            }
+            return {'type': 'circular', 'coords': ct.mask_coords, 'center_x': center_x,
+                    'center_y': center_y, 'radius': radius, 'enabled': ct.mask_enabled}
         elif len(ct.mask_coords) == 4:
             x1, y1, x2, y2 = ct.mask_coords
-            return {
-                'type': 'rectangular',
-                'coords': ct.mask_coords,
-                'x1': x1,
-                'y1': y1,
-                'x2': x2,
-                'y2': y2,
-                'enabled': ct.mask_enabled
-            }
-        else:
-            return None
+            return {'type': 'rectangular', 'coords': ct.mask_coords, 'x1': x1, 'y1': y1,
+                    'x2': x2, 'y2': y2, 'enabled': ct.mask_enabled}
+        return None
 
     @property
     def cap(self):
@@ -233,55 +234,62 @@ class VideoThread(QThread):
 
     @property
     def mode(self):
-        if hasattr(self, 'contour_tracker'):
-            return self.contour_tracker.mode
-        return self._mode
-        
+        return self.contour_tracker.mode
+
     @mode.setter
     def mode(self, mode_val):
         if mode_val not in ['grayscale', 'binary']:
             raise ValueError("Mode must be 'grayscale' or 'binary'.")
         self._mode = mode_val
-        if hasattr(self, 'contour_tracker'):
-            self.contour_tracker.mode = mode_val
+        self._update_tracker(mode=mode_val)
 
     def set_mode(self, mode_val):
         self.mode = mode_val
-            
+
     def add_process_worker(self, worker):
-        """Register an additional ProcessWorker for parallel analysis."""
-        if hasattr(self, '_result_ready_event') and worker.result_buffer is not None:
+        """Register an additional ProcessWorker (runs asynchronously on its own thread)."""
+        if worker.result_buffer is not None:
             worker.result_buffer.set_event(self._result_ready_event)
         self.process_workers.append(worker)
-        if hasattr(self, 'capture_worker') and hasattr(self.capture_worker, 'process_buffers') and worker.raw_buffer is not None:
-            self.capture_worker.process_buffers.append(worker.raw_buffer)
-        
-        # If the video thread is already running, spawn and start the thread for this worker immediately
         if self.isRunning() and self._run_flag:
-            import threading
             t = threading.Thread(target=worker.run, daemon=True)
             self._process_threads.append(t)
             t.start()
 
-    def store_tracking_data(self, timestamp, points, frame_id=None, meta=None):
-        """
-        Appends timestamp and points to the tracking lists whenever tracking is enabled.
-        """
-        if self.tracking:
-            self.timestamps.append(timestamp)
-            meta = meta or {}
-            self.frame_ids.append(-1 if frame_id is None else frame_id)
-            self.t_capture_ns.append(meta.get('t_capture_ns', -1))
-            self.t_capture_source.append(meta.get('t_capture_source', -1))
-            
-            # Ensure we have enough point lists for all detected points
-            while len(self.points) < len(points):
-                self.points.append([])
-            
-            # Append coordinates to each point's list
-            for i, point in enumerate(points):
-                self.points[i].append(point)
-                
+    # -- tracking data (from the frame log) -------------------------------------
+
+    def _log_column(self, name, dtype=None):
+        if not self.tracking:
+            return []
+        v = self.frame_log.array(name)
+        return v.tolist() if dtype is None else v.astype(dtype).tolist()
+
+    @property
+    def timestamps(self):
+        """Wall-clock timestamps of the processed frames (tracking only)."""
+        return self._log_column('wall_time')
+
+    @property
+    def frame_ids(self):
+        return self._log_column('frame_id')
+
+    @property
+    def t_capture_ns(self):
+        return self._log_column('t_capture_ns')
+
+    @property
+    def t_capture_source(self):
+        return self._log_column('t_capture_source')
+
+    @property
+    def points(self):
+        """``[[(x, y), ...]]``: the tracked centroid of every processed frame (tracking only)."""
+        if not self.tracking:
+            return []
+        name = self.tracker_module.name
+        xs, ys = self.frame_log.array(f'{name}.x'), self.frame_log.array(f'{name}.y')
+        return [list(zip(xs.astype(int).tolist(), ys.astype(int).tolist()))] if len(xs) else []
+
     def initialize_camera(self):
         pass
 
@@ -293,193 +301,189 @@ class VideoThread(QThread):
             if dir_path and not os.path.exists(dir_path):
                 os.makedirs(dir_path)
             self.recording_status = True
-            
+
             recording_fps = fps if fps is not None else getattr(self.capture_worker, 'fps', RECORDING_FPS)
             if recording_fps <= 0:
                 recording_fps = RECORDING_FPS
-                
+
             self.record_worker.start_recording(self.filepath, recording_fps, encoder)
             print(f"Video recording started: {self.filepath}")
         else:
             print("Video recording not started: No output file set.")
-        
+
     def stop_recording(self):
         """Stops the video recording."""
         self.recording_status = False
         self.record_worker.stop_recording()
         print("Video recording stopped.")
-            
+
     def initialize_video_writer(self, filepath):
         pass
-        
-    def run(self):
-        """
-        Main loop for the thread. Coordinates workers, drains result buffers,
-        and emits signals for display.
-        """
-        if not hasattr(self, 'capture_worker'):
-            return
 
-        # Start capture worker thread
+    # -- running -----------------------------------------------------------------
+
+    def _emit(self, timestamp, frame, points, contour, frame_id):
+        probes.register_timestamp(timestamp, frame_id)
+        probes.stamp('emit', frame_id)
+        self.frame_processed.emit(timestamp, frame, points, contour)
+
+    def _emit_newest(self, last_seq):
+        """Emit the newest main-chain frame if it is new. Returns its sequence number."""
+        item = self.chain.last_packet.read()
+        if item is None or item.seq == last_seq:
+            return last_seq
+        packet = item.value
+        out = packet.results.get(self.tracker_module.name)
+        if out is not None and out.get('frame') is not None and isinstance(out.get('points'), (tuple, list)):
+            self._emit(packet.frame.wall_time, out['frame'], out['points'], out.get('contour'),
+                       packet.frame_id)
+        return item.seq
+
+    def _emit_workers(self):
+        """Emit the newest displayable result of each additional ProcessWorker."""
+        for worker in self.process_workers:
+            result, r = None, worker.result_buffer.try_read_result()
+            while r is not None:
+                result, r = r, worker.result_buffer.try_read_result()
+            if result is None:
+                continue
+            data = result.data
+            if data.get('frame') is not None and isinstance(data.get('points'), (tuple, list)):
+                self._emit(result.timestamp, data['frame'], data['points'], data.get('contour'),
+                           result.frame_id)
+
+    def _pipeline_idle(self) -> bool:
+        return (self.chain.idle
+                and all(w._subscription_queue.empty() and not w.is_processing for w in self.process_workers))
+
+    def run(self):
+        """Start the workers, emit the display at ``display_fps``, stop them on exit."""
         self._capture_thread = threading.Thread(target=self.capture_worker.run, daemon=True)
         self._capture_thread.start()
-        
-        # Wait for capture worker to open the source and be ready
+
         if not self.capture_worker.ready_event.wait(timeout=5.0):
             self.camera_error_signal.emit("Timeout waiting for camera to initialize.")
             self._run_flag = False
             return
-            
         if self.capture_worker.error_message:
             self.camera_error_signal.emit(self.capture_worker.error_message)
             self._run_flag = False
             return
 
         self.fps = self.capture_worker.fps
-
-        # Start process and record worker threads
+        self.chain.fps = self.fps
+        self.frame_log.start()
+        self.chain.start()
         self._process_threads = []
         for worker in self.process_workers:
             t = threading.Thread(target=worker.run, daemon=True)
             self._process_threads.append(t)
-        self._record_thread = threading.Thread(target=self.record_worker.run, daemon=True)
-        
-        for t in self._process_threads:
             t.start()
+        self._record_thread = threading.Thread(target=self.record_worker.run, daemon=True)
         self._record_thread.start()
-        
-        # Drain results from ALL process workers and emit Qt signals
-        while self._run_flag:
-            got_result = False
-            for worker in self.process_workers:
-                result = worker.result_buffer.try_read_result()
-                if result is not None:
-                    data = result.data
-                    processed_frame = data.get('frame')
-                    points = data.get('points')
-                    if processed_frame is not None and isinstance(points, (tuple, list)):
-                        timestamp = result.timestamp
-                        contour = data.get('contour')
-                        self.store_tracking_data(timestamp, points, result.frame_id, result.meta)
-                        probes.register_timestamp(timestamp, result.frame_id)
-                        probes.stamp('emit', result.frame_id)
-                        self.frame_processed.emit(timestamp, processed_frame, points, contour)
-                    got_result = True
-            
-            if got_result:
-                continue
-            
-            # Check if file playback is finished and buffers are drained
-            if isinstance(self.capture_worker, FileCaptureWorker) and not self._capture_thread.is_alive():
-                queues_empty = all(w._subscription_queue is None or w._subscription_queue.empty() for w in self.process_workers)
-                workers_idle = all(not w.is_processing for w in self.process_workers)
-                results_empty = all(w.result_buffer._items_available == 0 for w in self.process_workers)
-                if queues_empty and workers_idle and results_empty:
-                    self._run_flag = False
-                    break
 
-            # Block reactively on the shared event rather than polling
-            self._result_ready_event.wait(timeout=0.05)
-            self._result_ready_event.clear()
-        
-        # Shutdown workers sequentially
+        interval = 1.0 / self.display_fps if self.display_fps else 0.0
+        last_seq = 0
+        next_tick = time.perf_counter()
+        while self._run_flag:
+            next_tick += interval
+            delay = next_tick - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+            else:
+                next_tick = time.perf_counter()
+            last_seq = self._emit_newest(last_seq)
+            self._emit_workers()
+            if self.chain.error is not None:
+                self.camera_error_signal.emit(f"Main chain stopped: {self.chain.error}")
+                break
+            # File playback finished and everything processed
+            if isinstance(self.capture_worker, FileCaptureWorker) and not self._capture_thread.is_alive():
+                if self._pipeline_idle():
+                    time.sleep(0.02)
+                    if self._pipeline_idle():
+                        last_seq = self._emit_newest(last_seq)
+                        self._emit_workers()
+                        break
+        self._run_flag = False
+
+        # Shutdown: capture first, then consumers, so queued frames are processed
         self.capture_worker.stop()
         if self._capture_thread.is_alive():
             self._capture_thread.join(timeout=2.0)
-            
+        self.chain.stop()
         for worker in self.process_workers:
             worker.stop()
         for t in self._process_threads:
             if t.is_alive():
                 t.join(timeout=2.0)
-                
         self.record_worker.stop()
         if self._record_thread.is_alive():
             self._record_thread.join(timeout=2.0)
-        
+        self.frame_log.stop()
         print("Video thread stopped and resources released.")
-    
+
     def append_to_file(self, h5file):
         """
-        Save tracking data (timestamps and centroid positions) to an HDF5 file.
-        
-        Creates a '/video_tracking' group in the HDF5 file and saves:
-        - 'timestamps': array of frame timestamps (float)
-        - 'centroid_x': array of x-coordinates of tracked centroids (int)
-        - 'centroid_y': array of y-coordinates of tracked centroids (int)
-        
-        Tracking data is collected whenever tracking is enabled (tracking=True),
-        independently of whether video recording is active. This allows you to
-        save tracking data without necessarily saving the raw video file.
-        
-        Args:
-            h5file: Open HDF5 file handle (from h5py)
-            
-        Returns:
-            HDF5 group object containing the tracking datasets
-            
+        Save tracking data to an HDF5 file.
+
+        Creates ``/videoTracking`` with:
+        - 'timestamps': wall-clock time of each processed frame (float)
+        - 'centroid_x', 'centroid_y': tracked centroid (int; -1 when not found)
+        - 'frame_id', 't_capture_ns', 't_capture_source': frame identity and
+          capture clock (see phonotaxis/timing.py)
+        - 'frameLog/': every column of the per-frame log (step times, etc.)
+
         Raises:
             UserWarning: If no tracking data has been collected
             RuntimeError: If there's an error creating the HDF5 group or datasets
         """
-        if len(self.timestamps) == 0:
+        if not self.tracking or len(self.frame_log) == 0:
             raise UserWarning('No tracking data found. Make sure tracking was enabled (tracking=True).')
-        
         try:
-            tracking_group = h5file.create_group('/videoTracking')
-            
-            # Save timestamps
-            tracking_group.create_dataset('timestamps', data=np.array(self.timestamps))
-            # Frame identity and capture clock (see phonotaxis/timing.py).
+            cols = self.frame_log.arrays()
+            name = self.tracker_module.name
+            g = h5file.create_group('/videoTracking')
+            g.create_dataset('timestamps', data=cols['wall_time'])
+            g.create_dataset('centroid_x', data=cols.get(f'{name}.x', np.array([])).astype(int))
+            g.create_dataset('centroid_y', data=cols.get(f'{name}.y', np.array([])).astype(int))
             # t_capture_ns is on the perf_counter clock; t_capture_source is a
             # CaptureClock code (0 camera, 1 host, 2 file, 3 sidecar; -1 unknown).
-            tracking_group.create_dataset('frame_id', data=np.array(self.frame_ids, dtype=np.int64))
-            tracking_group.create_dataset('t_capture_ns', data=np.array(self.t_capture_ns, dtype=np.int64))
-            tracking_group.create_dataset('t_capture_source', data=np.array(self.t_capture_source, dtype=np.int8))
-            
-            # Save centroid coordinates
-            # self.points is a list of lists, where each element is a list of (x,y) tuples for one point
-            # For the typical case of tracking one object, we have self.points[0] = [(x1,y1), (x2,y2), ...]
-            if len(self.points) > 0 and len(self.points[0]) > 0:
-                # Extract x and y coordinates from the first tracked point
-                centroid_x = np.array([point[0] for point in self.points[0]])
-                centroid_y = np.array([point[1] for point in self.points[0]])
-                
-                tracking_group.create_dataset('centroid_x', data=centroid_x)
-                tracking_group.create_dataset('centroid_y', data=centroid_y)
-            else:
-                # No points tracked, create empty datasets
-                tracking_group.create_dataset('centroid_x', data=np.array([]))
-                tracking_group.create_dataset('centroid_y', data=np.array([]))
-            
-            return tracking_group
-            
+            g.create_dataset('frame_id', data=cols['frame_id'].astype(np.int64))
+            g.create_dataset('t_capture_ns', data=cols['t_capture_ns'].astype(np.int64))
+            g.create_dataset('t_capture_source', data=cols['t_capture_source'].astype(np.int8))
+            self.frame_log.save(g.create_group('frameLog'))
+            return g
         except Exception as e:
             raise RuntimeError(f'Error saving video tracking data to file: {str(e)}')
-        
+
     def drop_counts(self) -> dict:
         """
-        Frames lost at each point of the pipeline so far.
+        Frames lost or skipped at each point of the pipeline so far.
 
-        Returns a dict with:
           'camera': frames the camera produced but never delivered (gaps in the
                     camera's frame counter), or None if the camera has no counter;
+          'main_chain': frames the main chain skipped because a newer one was waiting;
           'bus': overwritten items per subscription, by publisher name;
-          'skipped': inputs skipped by latest_only workers, by worker name;
-          'recorder': frames lost before being written to video.
+          'skipped': inputs skipped by latest_only ProcessWorkers, by worker name;
+          'recorder': frames lost before being written to video;
+          'frame_log': rows lost because the log writer fell behind.
         """
         cam = getattr(self.capture_worker, 'camera_drops', None)
         return {
             'camera': cam.dropped if cam is not None and cam.known else None,
+            'main_chain': self.chain.skipped,
             'bus': self.result_bus.drop_counts(),
             'skipped': {w.name: getattr(w, 'skipped_count', 0) for w in self.process_workers},
             'recorder': self.record_worker.dropped_count,
+            'frame_log': self.frame_log.overflow,
         }
 
     def stop(self):
         """Stops the video capture thread gracefully."""
         self._run_flag = False
         self.wait()
+
 
 
 class VideoInterface(QObject):

@@ -258,6 +258,10 @@ class FileCaptureWorker:
         frame_interval = 1.0 / fps if fps > 0 else 0.0
         # Deterministic capture clock at the file's own frame rate (not fps_limit).
         self.clock = FileClock(self.file_fps)
+        # Replay of a recording with a sidecar: reuse its frame ids and clocks.
+        sidecar_row = getattr(self.video_source, 'sidecar_row', None)
+        if getattr(self.video_source, 'sidecar', None) is None:
+            sidecar_row = None
         
         last_frame_time = time.time()
         
@@ -307,14 +311,24 @@ class FileCaptureWorker:
                         break
                 frame = info.image
                         
-                frame_id = self.next_frame_id
-                self.next_frame_id += 1
+                row = sidecar_row(info.source_index) if sidecar_row is not None else None
+                if row is not None:
+                    # Replay of a recording: original identity and clocks.
+                    frame_id = row['frame_id']
+                    self.next_frame_id = frame_id + 1
+                    t_capture, source = row['t_capture_ns'], CaptureClock.SIDECAR
+                    info.camera_frame_id = row['camera_frame_id']
+                    info.hw_timestamp_ns = row['hw_timestamp_ns']
+                    timestamp = row['wall_time']
+                else:
+                    frame_id = self.next_frame_id
+                    self.next_frame_id += 1
+                    t_capture, source = self.clock.stamp(frame_id)
+                    timestamp = time.time()
                 probes.stamp('arrival', frame_id, info.t_arrival_ns)
                 self.captured_count += 1
-                timestamp = time.time()
                 self.capture_log[timestamp] = self.captured_count
                 gray = self._ensure_grayscale(frame)
-                t_capture, source = self.clock.stamp(frame_id)
 
                 result = WorkerResult(timestamp, {'frame': gray}, self.name,
                                       frame_id=frame_id,
@@ -464,6 +478,7 @@ class ContourTracker:
             'points': points,
             'contour': largest_contour,
             'orientations': orientations,
+            'area': float(largest_area) if centroid != (-1, -1) else 0.0,
         }
 
 

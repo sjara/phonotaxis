@@ -33,11 +33,12 @@ paradigms.
    - [Stateful strategy example](#stateful-strategy-example)
 8. [Registering a Worker at Runtime](#registering-a-worker-at-runtime)
 9. [VideoSource — Swapping the Camera Backend](#videosource--swapping-the-camera-backend)
-10. [Frame IDs, Capture Time and Drops](#frame-ids-capture-time-and-drops)
-11. [Performance Notes & Tuning](#performance-notes--tuning)
-12. [Benchmark Tool](#benchmark-tool)
-13. [Latency Budget](#latency-budget)
-14. [Module Reference](#module-reference)
+10. [Main Chain, Connections and Frame Log](#main-chain-connections-and-frame-log)
+11. [Frame IDs, Capture Time and Drops](#frame-ids-capture-time-and-drops)
+12. [Performance Notes & Tuning](#performance-notes--tuning)
+13. [Benchmark Tool](#benchmark-tool)
+14. [Latency Budget](#latency-budget)
+15. [Module Reference](#module-reference)
 
 ---
 
@@ -330,17 +331,35 @@ record_worker.stop_recording()
 
 ## VideoThread — The Coordinator
 
-`VideoThread` is still a `QThread` subclass. Its `run()` method is now a thin coordinator:
+`VideoThread` is still a `QThread` subclass. It owns:
+- the capture worker;
+- the **main chain**, with the tracker inline (see
+  [Main Chain, Connections and Frame Log](#main-chain-connections-and-frame-log));
+- the recorder;
+- the **frame log**;
+- any additional `ProcessWorker`s.
 
-1. Starts the capture worker thread; blocks on `ready_event`.
-2. Starts all registered process worker threads and the record worker thread.
-3. Enters a drain loop:
-   - Polls each process worker's `SharedBuffer`.
-   - If a result is ready, unpacks `WorkerResult.data` and emits `frame_processed(timestamp, frame, points, contour)`.
-   - If no results are ready, blocks reactively on `_result_ready_event.wait(timeout=0.05)`, consuming 0% CPU while idle.
-4. On shutdown: joins the capture thread, then process threads, then the record thread (sequential ordering prevents the FFmpeg pipe from being closed while frames are still in flight).
+Its `run()`:
 
-**Public API (unchanged):**
+1. Starts the capture worker thread and blocks on `ready_event`.
+2. Starts the frame log, the main chain (its own thread), the additional process workers and
+   the record worker.
+3. **Display loop.** At `display_fps` (default 60 Hz) it emits the newest main-chain frame on
+   `frame_processed`, and the newest displayable result of each additional worker. Frames in
+   between are not emitted, so the Qt queue can never build up a backlog, and nothing in the
+   pipeline waits for the GUI. Every frame is still processed and logged.
+4. **Shutdown** stops capture first, then the chain and workers, then the recorder, then the
+   frame log. Queued frames are therefore still written.
+
+`frame_processed` runs at display rate, not camera rate. Do not detect events in its slot:
+short events can fall between two display frames. Events are produced inside the pipeline
+instead (branch 3: detectors and task logic).
+
+The tracking data (`timestamps`, `points`, `frame_ids`, `t_capture_ns`) are read from the
+frame log. `append_to_file` writes `/videoTracking` and the full log under
+`/videoTracking/frameLog`.
+
+**Public API** (unchanged, plus the last three rows):
 
 | Method / Property | Description |
 |---|---|
@@ -356,7 +375,10 @@ record_worker.stop_recording()
 | `set_mode(mode)` | `'grayscale'` or `'binary'` |
 | `start_recording(filepath, fps, encoder)` | Begin recording |
 | `stop_recording()` | End the current file; it is finalised on the record thread |
-| `add_process_worker(worker)` | Register a custom `ProcessWorker` |
+| `add_process_worker(worker)` | Register a custom `ProcessWorker` (asynchronous, own thread) |
+| `add_module(module)` | Add an inline module to the main chain, after the tracker |
+| `chain`, `frame_log` | The `MainChain` and its `FrameLog` |
+| `drop_counts()` | Frames lost or skipped at each step |
 | `result_bus` | The shared `ResultBus` for wiring custom workers |
 | `cap` property | Returns the underlying `cv2.VideoCapture` (compat shim) |
 | `paused` property | Pause/resume file playback |
@@ -664,6 +686,81 @@ class MyCamera(VideoSource):
 
 ---
 
+## Main Chain, Connections and Frame Log
+
+`phonotaxis/pipeline.py` implements the model from
+`implementation_plans/perception_task_separation_recommendation.md`. The pipeline is built from
+**modules**, which are only computations (`step(input) -> output`), joined by **connections**,
+which decide the thread and the timing alignment.
+
+| Connection | How | Thread | Alignment |
+|---|---|---|---|
+| Inline | `chain.add(module)` | Main chain | Same frame; adds its time to the chain |
+| Fork-join | `chain.add_parallel([...])` | — | Reserved; raises `NotImplementedError` until a measurement needs it |
+| Async, latest | `AsyncLatest(module, source_topic)` | Its own | Newest input only (skips counted); output read with `packet.read_latest(name)`, with its source frame and age logged |
+| Async, lossless | `AsyncLossless(module, source_topic)` | Its own | Every input, in order, processed in batches (`step_batch`); lag and backlog reported; queue overflow is an error |
+
+### Writing a module
+
+```python
+from phonotaxis.pipeline import Module
+
+class Speed(Module):
+    name = 'speed'
+    def step(self, packet):                       # inline: input is the FramePacket
+        x, y = packet.get('contour_tracker')['points'][0]
+        ...
+        return {'speed': v}
+    def log_fields(self, out):                    # scalars saved in the frame log
+        return {'v': out['speed']}
+
+video_thread.add_module(Speed())                  # runs on every processed frame
+```
+
+`packet.frame` holds `frame_id`, `image`, `t_capture_ns`, `t_capture_source` and the other
+clocks. `packet.get(name)` returns an earlier module's output.
+
+### The main chain (`MainChain`)
+
+- **Frames:** takes the newest captured frame and counts the skipped ones (`chain.skipped`).
+  In replay mode it processes every frame in order.
+- **Order and timing:** runs the inline modules in order and stamps each step's time.
+- **Budget:** checks a time budget of 70% of the frame interval at p99. If it is exceeded, it
+  warns and names the slow steps.
+- **Errors:** an exception is recorded on that frame and the frame's remaining steps are
+  skipped. The chain keeps running.
+- **Parameter changes** (`chain.update(name, **params)`, used by `VideoThread.set_threshold`
+  and the mask setters) are applied between frames, so a module never sees a half-applied
+  change.
+- **Output:** every `FramePacket` is published on `chain.output` (a `Topic`) for async
+  consumers, and kept in `chain.last_packet` for the display.
+- **Thread switching:** at start-up the chain sets the interpreter's switch interval to 0.5 ms
+  (`sys.setswitchinterval`).
+
+### Frame log (`FrameLog`)
+
+The log has one row per processed frame:
+- `frame_id` and the clocks;
+- `dur_us.<module>`: the time of each step;
+- `<module>.<field>`: the module's `log_fields`;
+- `merge.<source>.frame_id` / `.age_us`: the alignment of each latest-value merge;
+- `error` and `params_changed`.
+
+Rows are queued, and a writer thread stores them in chunked NumPy columns (about 8 bytes per
+column per frame). `frame_log.arrays()` returns the columns; `frame_log.save(h5group)` writes
+them.
+
+### Replay
+
+`ReplaySource(video)` reads the recorder's sidecar, so every frame keeps its original
+`frame_id` and `t_capture_ns` (`t_capture_source = SIDECAR`). `VideoThread(ReplaySource(video),
+replay=True, tracking=True)` processes every frame in order, as fast as possible.
+`devel/replay_session.py <video> [--log live.h5]` does this headless and writes the frame log.
+With `--log`, it reproduces the latest-value pairings recorded in a previous log
+(`merge_plan_from_log`), so two replays give identical results.
+
+---
+
 ## Frame IDs, Capture Time and Drops
 
 ### Frame identity
@@ -800,9 +897,13 @@ python devel/benchmark_videothread.py \
 - Pipeline drop rate (%)
 - Locomotion worker drop rate (if paradigm enabled)
 - Mean, p95, p99 capture-to-display latency
-- Per-hop latency from the probes (`timing.probes`): frame arrival → worker start → worker
-  end → `VideoThread` emit → `frame_processed` slot (disable with `--no-probes`)
+- Main chain: frames processed and skipped, budget, mean time of each step
+- Per-hop latency from the probes (`timing.probes`): frame arrival → main chain start → main
+  chain end → display emit → `frame_processed` slot (disable with `--no-probes`). Since branch
+  2, emit and slot happen at display rate (60 Hz), so `arrival→main.end` is the pipeline
+  latency that matters for events
 - `VideoThread.drop_counts()`
+- `--output-data` writes the frame log as CSV
 
 `--gui-load MS` blocks the GUI thread for `MS` ms at random intervals (mean 200 ms), to show
 how a busy GUI affects the tail.

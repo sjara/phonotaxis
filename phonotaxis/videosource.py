@@ -215,3 +215,60 @@ class CV2VideoSource(VideoSource):
         if self.cap is None:
             return False
         return self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+
+
+class ReplaySource(CV2VideoSource):
+    """
+    A recorded video plus its sidecar ``<video>.frames.csv`` (written by RecordWorker).
+
+    Replaying through ``FileCaptureWorker`` gives every frame its original
+    ``frame_id`` and ``t_capture_ns`` (``t_capture_source = SIDECAR``), so a
+    replay's frame log lines up with the live session's.  Without a sidecar
+    it behaves like a plain video file (``FILE`` clock).
+    """
+
+    def __init__(self, video_path: str, sidecar_path: Optional[str] = None):
+        super().__init__(video_path)
+        import os
+        if sidecar_path is None:
+            root, _ = os.path.splitext(video_path)
+            candidate = root + '.frames.csv'
+            sidecar_path = candidate if os.path.exists(candidate) else None
+        self.sidecar_path = sidecar_path
+        self.sidecar = self._load(sidecar_path) if sidecar_path else None
+
+    @staticmethod
+    def _load(path):
+        import csv
+        cols = {}
+        with open(path, newline='') as f:
+            for row in csv.DictReader(f):
+                for k, v in row.items():
+                    cols.setdefault(k, []).append(v)
+
+        def ints(name):
+            return np.array([int(v) if v not in ('', None) else -1 for v in cols.get(name, [])],
+                            dtype=np.int64)
+        return {
+            'frame_id': ints('frame_id'),
+            'camera_frame_id': ints('camera_frame_id'),
+            't_capture_ns': ints('t_capture_ns'),
+            'hw_timestamp_ns': ints('hw_timestamp_ns'),
+            'wall_time': np.array([float(v) if v else np.nan for v in cols.get('wall_time', [])]),
+        }
+
+    def sidecar_row(self, index: int) -> Optional[dict]:
+        """The sidecar entry of the *index*-th frame of the video, or None."""
+        if self.sidecar is None or index is None or not (0 <= index < len(self.sidecar['frame_id'])):
+            return None
+        s = self.sidecar
+
+        def opt(v):
+            return None if v < 0 else int(v)
+        return {
+            'frame_id': int(s['frame_id'][index]),
+            't_capture_ns': int(s['t_capture_ns'][index]),
+            'camera_frame_id': opt(s['camera_frame_id'][index]),
+            'hw_timestamp_ns': opt(s['hw_timestamp_ns'][index]),
+            'wall_time': float(s['wall_time'][index]),
+        }
