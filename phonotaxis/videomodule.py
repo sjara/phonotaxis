@@ -12,8 +12,12 @@ from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtCore import QThread, pyqtSignal, Qt, QObject
 import threading
 from .videoworkers import CaptureWorker, ProcessWorker, RecordWorker, ContourTracker, FileCaptureWorker
-from .pipeline import FrameLog, MainChain
+from .pipeline import AsyncLossless, EventSink, FrameLog, MainChain, Observation, Topic
 from .modules import Tracker
+from .kinematics import Kinematics
+from .detectors import ZoneDetector, check_zone, point_in_zone
+from .task import TaskLogic, _TaskModule
+from .latest import LatestValue
 from .resultbus import ResultBus, WorkerResult, SharedBuffer
 from .videosource import VideoSource, CV2VideoSource
 from .timing import probes
@@ -38,13 +42,27 @@ class VideoThread(QThread):
     Every processed frame is logged in ``frame_log`` (ids, clocks, step times,
     tracker output), which ``append_to_file`` saves.
 
+    The main chain is: tracker -> ``kinematics`` (an ``Observation`` per frame)
+    -> any detectors/modules added with ``add_module``.  Observations are
+    published on ``observations``; task logic added with ``add_task`` runs on
+    them asynchronously and losslessly.  Events from detectors and tasks go to
+    ``events`` (an ``EventSink``) and are re-emitted on ``event_emitted`` in
+    the GUI thread (``EventRouter``/``VideoInterface`` forward them to the
+    state machine).
+
     Signals:
         camera_error_signal (str): Emitted when there is an error with the camera.
         frame_processed (float, np.ndarray, tuple, object): wall-clock timestamp,
             display frame, tracked points and contour of the newest frame.
+        event_emitted (object): an ``Event`` from a detector or task (queued to
+            the GUI thread, one signal per event).
+        task_updated (str, object): task name and its newest ``TaskOutput``,
+            at most ``display_fps`` times per second (for plots and displays).
     """
     camera_error_signal = pyqtSignal(str)
     frame_processed = pyqtSignal(float, np.ndarray, tuple, object) # Emits timestamp, frame, points, and contour
+    event_emitted = pyqtSignal(object)
+    task_updated = pyqtSignal(str, object)
 
     def __init__(self, camera_index=0, mode='grayscale', tracking=False, debug=False, fps_limit=None,
                  loop=False, start_paused=False, replay=False, display_fps=60.0, merge_plan=None):
@@ -102,10 +120,19 @@ class VideoThread(QThread):
         self.chain = MainChain(self._chain_sub, name='main', mode='replay' if replay else 'live',
                                frame_log=self.frame_log, merge_plan=merge_plan)
         self.chain.add(self.tracker_module)
+        self.kinematics = self.chain.add(Kinematics(source=self.tracker_module.name))
+        self.observations = Topic('observations')
+        self.events = EventSink()
+        self.events.add_listener(self.event_emitted.emit)
+        self.tasks: Dict[str, dict] = {}   # name -> {'task', 'conn', 'log'}
+        self.tracker_center = LatestValue()   # (cx, cy) of the last tracked frame
         self.chain.add_sink(self._publish_tracker_result)
+        self.chain.add_sink(self._publish_observation)
 
         # Setup record worker
         self.record_worker = RecordWorker(bus=self.result_bus, subscribe_to='capture')
+        self.recorders: Dict[str, RecordWorker] = {}   # extra recorders (add_recorder)
+        self._recorder_threads: List[threading.Thread] = []
 
         # Setup capture worker
         if is_file:
@@ -134,22 +161,99 @@ class VideoThread(QThread):
         if out is None:
             return
         f = packet.frame
+        c = out.get('crop_center')
+        if c is not None:
+            self.tracker_center.write(c, f.frame_id, f.t_capture_ns)
         self.result_bus.publish(WorkerResult(
             f.wall_time, out, self.tracker_module.name, frame_id=f.frame_id,
             meta={'t_capture_ns': f.t_capture_ns, 't_capture_source': f.t_capture_source,
                   't_arrival_ns': f.t_arrival_ns, 'camera_frame_id': f.camera_frame_id,
                   'hw_timestamp_ns': f.hw_timestamp_ns}))
 
-    def _update_tracker(self, **params):
-        """Apply now if the chain is not running, else at the next frame boundary."""
+    def _publish_observation(self, packet):
+        """Sink: events of this frame to the event sink, the Observation to the tasks."""
+        if packet.events:
+            self.events.emit(packet.events)
+        obs = packet.results.get(self.kinematics.name)
+        if isinstance(obs, Observation):
+            self.observations.publish(obs)
+
+    def update_module(self, name, **params):
+        """Change an inline module's parameters: now if the chain is not running,
+        else at the next frame boundary (thread-safe)."""
         if self.chain.running:
-            self.chain.update(self.tracker_module.name, **params)
+            self.chain.update(name, **params)
         else:
-            self.tracker_module.update(**params)
+            self.chain.module(name).update(**params)
+
+    def _update_tracker(self, **params):
+        self.update_module(self.tracker_module.name, **params)
+
+    def set_kinematics(self, **params):
+        """``smoothing_window``, ``dt_mode`` ('timestamp'/'nominal'), ``fps``, ``reset=True``."""
+        self.update_module(self.kinematics.name, **params)
 
     def add_module(self, module):
-        """Add an inline module to the main chain (after the tracker)."""
+        """Add an inline module (detector, control mapper, ...) at the end of the main chain."""
         return self.chain.add(module)
+
+    def add_task(self, task: TaskLogic, capacity: int = 100_000, lag_warning_ms: float = 20.0):
+        """
+        Run *task* on every ``Observation``, in order, on its own thread (async lossless).
+
+        Its events go to ``events``; its ``vars`` to a per-task log (one row per
+        observation, keyed by frame_id); its newest output to ``task_updated``.
+        Add tasks before ``start()`` so no observation is missed.
+        """
+        if task.name in self.tasks:
+            raise ValueError(f"duplicate task name '{task.name}'")
+        if self.replay:
+            lag_warning_ms = float('inf')   # capture times are on the recording's clock
+        conn = AsyncLossless(_TaskModule(task), self.observations, name=task.name,
+                             capacity=capacity, lag_warning_ms=lag_warning_ms)
+        log = FrameLog()
+        entry = {'task': task, 'conn': conn, 'log': log, 'last_seq': 0}
+
+        def on_output(out, log=log):
+            if out.events:
+                self.events.emit(out.events)
+            row = {'frame_id': out.frame_id, 't_capture_ns': out.t_capture_ns}
+            if out.events:
+                row['events'] = len(out.events)
+            row.update(out.vars)
+            log.log(row)
+
+        conn.output.subscribe_callback(on_output)
+        self.tasks[task.name] = entry
+        if self.isRunning() and self._run_flag:
+            log.start()
+            conn.start()
+        return conn
+
+    def add_recorder(self, name, select=None, transform=None, subscribe_to='capture', **kw):
+        """
+        An extra ``RecordWorker`` on the raw captured frames, started and stopped
+        with this thread.  E.g. a 210 fps crop next to the default recorder::
+
+            crop = vt.add_recorder('crop', transform=CropTransform(480, vt.tracker_center))
+            crop.start_recording(path, fps=210)
+
+        and a 30 fps copy: ``vt.record_worker.select = EveryNth(7)``.
+        """
+        if name in self.recorders:
+            raise ValueError(f"duplicate recorder name '{name}'")
+        rec = RecordWorker(bus=self.result_bus, subscribe_to=subscribe_to, name=name,
+                           select=select, transform=transform, **kw)
+        self.recorders[name] = rec
+        if self.isRunning() and self._run_flag:
+            t = threading.Thread(target=rec.run, daemon=True, name=f'recorder:{name}')
+            self._recorder_threads.append(t)
+            t.start()
+        return rec
+
+    def task_output(self, name):
+        """Newest ``TaskOutput`` of task *name* (a ``Latest`` with frame and age), or None."""
+        return self.tasks[name]['conn'].value.read()
 
     # -- parameters ----------------------------------------------------------
 
@@ -352,8 +456,16 @@ class VideoThread(QThread):
                 self._emit(result.timestamp, data['frame'], data['points'], data.get('contour'),
                            result.frame_id)
 
+    def _emit_tasks(self):
+        for name, t in self.tasks.items():
+            item = t['conn'].value.read()
+            if item is not None and item.seq != t['last_seq']:
+                t['last_seq'] = item.seq
+                self.task_updated.emit(name, item.value)
+
     def _pipeline_idle(self) -> bool:
         return (self.chain.idle
+                and all(t['conn'].idle for t in self.tasks.values())
                 and all(w._subscription_queue.empty() and not w.is_processing for w in self.process_workers))
 
     def run(self):
@@ -373,6 +485,9 @@ class VideoThread(QThread):
         self.fps = self.capture_worker.fps
         self.chain.fps = self.fps
         self.frame_log.start()
+        for t in self.tasks.values():
+            t['log'].start()
+            t['conn'].start()
         self.chain.start()
         self._process_threads = []
         for worker in self.process_workers:
@@ -381,6 +496,10 @@ class VideoThread(QThread):
             t.start()
         self._record_thread = threading.Thread(target=self.record_worker.run, daemon=True)
         self._record_thread.start()
+        for name, rec in self.recorders.items():
+            t = threading.Thread(target=rec.run, daemon=True, name=f'recorder:{name}')
+            self._recorder_threads.append(t)
+            t.start()
 
         interval = 1.0 / self.display_fps if self.display_fps else 0.0
         last_seq = 0
@@ -394,6 +513,7 @@ class VideoThread(QThread):
                 next_tick = time.perf_counter()
             last_seq = self._emit_newest(last_seq)
             self._emit_workers()
+            self._emit_tasks()
             if self.chain.error is not None:
                 self.camera_error_signal.emit(f"Main chain stopped: {self.chain.error}")
                 break
@@ -404,6 +524,7 @@ class VideoThread(QThread):
                     if self._pipeline_idle():
                         last_seq = self._emit_newest(last_seq)
                         self._emit_workers()
+                        self._emit_tasks()
                         break
         self._run_flag = False
 
@@ -412,14 +533,22 @@ class VideoThread(QThread):
         if self._capture_thread.is_alive():
             self._capture_thread.join(timeout=2.0)
         self.chain.stop()
+        for t in self.tasks.values():   # lossless: drains its queue before stopping
+            t['conn'].stop(timeout=5.0)
+            t['log'].stop()
         for worker in self.process_workers:
             worker.stop()
         for t in self._process_threads:
             if t.is_alive():
                 t.join(timeout=2.0)
         self.record_worker.stop()
+        for rec in self.recorders.values():
+            rec.stop()
         if self._record_thread.is_alive():
             self._record_thread.join(timeout=2.0)
+        for t in self._recorder_threads:
+            if t.is_alive():
+                t.join(timeout=2.0)
         self.frame_log.stop()
         print("Video thread stopped and resources released.")
 
@@ -433,6 +562,10 @@ class VideoThread(QThread):
         - 'frame_id', 't_capture_ns', 't_capture_source': frame identity and
           capture clock (see phonotaxis/timing.py)
         - 'frameLog/': every column of the per-frame log (step times, etc.)
+        - 'events/': every event from detectors and tasks (name, frame_id,
+          t_capture_ns, t_onset_ns, source, t_emit_ns)
+        - 'tasks/<name>/': each task's log (frame_id, t_capture_ns, its vars)
+          and 'commands/' (frame_id, name, arguments as text)
 
         Raises:
             UserWarning: If no tracking data has been collected
@@ -453,6 +586,15 @@ class VideoThread(QThread):
             g.create_dataset('t_capture_ns', data=cols['t_capture_ns'].astype(np.int64))
             g.create_dataset('t_capture_source', data=cols['t_capture_source'].astype(np.int8))
             self.frame_log.save(g.create_group('frameLog'))
+            g.attrs['kinematics_dt_mode'] = self.kinematics.dt_mode
+            g.attrs['kinematics_smoothing_window'] = self.kinematics.smoothing_window
+            self.events.save(g.create_group('events'))
+            if self.tasks:
+                tg = g.create_group('tasks')
+                for name, t in self.tasks.items():
+                    sub = tg.create_group(name)
+                    t['log'].save(sub)
+                    _save_command_log(sub, t['task'].command_log)
             return g
         except Exception as e:
             raise RuntimeError(f'Error saving video tracking data to file: {str(e)}')
@@ -476,7 +618,9 @@ class VideoThread(QThread):
             'bus': self.result_bus.drop_counts(),
             'skipped': {w.name: getattr(w, 'skipped_count', 0) for w in self.process_workers},
             'recorder': self.record_worker.dropped_count,
+            'recorders': {n: r.dropped_count for n, r in self.recorders.items()},
             'frame_log': self.frame_log.overflow,
+            'tasks': {n: t['conn'].overflow for n, t in self.tasks.items()},
         }
 
     def stop(self):
@@ -486,301 +630,270 @@ class VideoThread(QThread):
 
 
 
-class VideoInterface(QObject):
+def _save_command_log(h5group, command_log):
+    import h5py
+    g = h5group.create_group('commands')
+    g.create_dataset('frame_id', data=np.array([c[0] for c in command_log], dtype=np.int64))
+    g.create_dataset('name', data=np.array([c[1] for c in command_log], dtype=object),
+                     dtype=h5py.string_dtype())
+    g.create_dataset('args', data=np.array([repr(c[2]) for c in command_log], dtype=object),
+                     dtype=h5py.string_dtype())
+
+
+class EventRouter(QObject):
     """
-    Interface between video events and state machine.
-    
-    This class manages the connection between video-based events (e.g., ROI entry/exit,
-    zone crossings) and state machine events, providing:
-    
-    - Event mapping: translates video detections to state machine events
-    - Zone monitoring: tracks when tracked objects enter/exit defined zones
-    - Named access: uses human-readable names for zones
-    - Flexible configuration: supports multiple zones with different shapes
-    
-    The interface creates a consistent event structure:
-    - Input events: '{zone_name}in' (object entered zone)
-                   '{zone_name}out' (object exited zone)
-    
-    Zone types supported:
-    - Circular zones: defined by (center_x, center_y, radius)
-    - Rectangular zones: defined by (x1, y1, x2, y2) or center + dimensions
-    
+    Forward pipeline events (``Event``) to a state machine, in the GUI thread.
+
+    It owns the event numbering of a set of inputs: each input ``name``
+    gives the events ``{name}in`` and ``{name}out``, numbered from
+    ``event_offset`` in order (the ``StateMatrix`` convention).  Events whose
+    names are not in the mapping are ignored, so several routers can listen
+    to the same ``VideoThread``.
+
+    Events are forwarded only while the state machine is active.  When the
+    state machine becomes active, ``on_activated`` is called (zones use it to
+    re-arm, so an animal already inside a zone at the start gives an ``in``).
+
+    Usage (events from task logic, e.g. ``LocomotionTask`` emits ``Goalin``)::
+
+        router = EventRouter(video_thread, inputs=['Goal'])
+        router.connect_state_machine(controller.state_machine)
+        arduino_offset = len(router.get_events())
+    """
+
+    def __init__(self, video_thread=None, inputs: Optional[List[str]] = None, event_offset: int = 0,
+                 debug: bool = False, parent: Optional[QObject] = None):
+        super().__init__(parent)
+        self.video_thread = video_thread
+        self.debug = debug
+        self.event_offset = event_offset
+        self.state_machine = None
+        self.event_mapping: Dict[str, int] = {}
+        self._sm_was_active = False
+        self.forwarded = 0
+        self.events = {}
+        self._number_inputs(inputs or [])
+        if video_thread is not None and hasattr(video_thread, 'event_emitted'):
+            video_thread.event_emitted.connect(self.on_event)
+
+    def _number_inputs(self, inputs):
+        self.events = {}
+        i = self.event_offset
+        for name in inputs:
+            self.events[f'{name}in'] = i
+            self.events[f'{name}out'] = i + 1
+            i += 2
+
+    def get_events(self) -> Dict[str, int]:
+        """Event name -> index (two per input: '{name}in', '{name}out')."""
+        return self.events.copy()
+
+    def connect_state_machine(self, state_machine):
+        self.state_machine = state_machine
+        self.event_mapping = self.get_events()
+        self._sm_was_active = False
+        if hasattr(state_machine, 'stateChanged'):
+            state_machine.stateChanged.connect(self._on_state_changed)
+
+    def disconnect_state_machine(self):
+        if self.state_machine is not None and hasattr(self.state_machine, 'stateChanged'):
+            try:
+                self.state_machine.stateChanged.disconnect(self._on_state_changed)
+            except TypeError:
+                pass
+        self.state_machine = None
+        self.event_mapping.clear()
+
+    def _on_state_changed(self, _state):
+        if self.state_machine is not None and self.state_machine.is_active and not self._sm_was_active:
+            self._sm_was_active = True
+            self.on_activated()
+
+    def on_activated(self):
+        """Called in the GUI thread when the state machine becomes active."""
+
+    def on_event(self, event):
+        """Slot for ``VideoThread.event_emitted``."""
+        sm = self.state_machine
+        if sm is None:
+            return
+        if not sm.is_active:
+            self._sm_was_active = False
+            return
+        idx = self.event_mapping.get(event.name)
+        if idx is None:
+            return
+        if probes.enabled:
+            probes.set_context(event.frame_id)
+            probes.stamp('slot', event.frame_id)
+        if self.debug:
+            print(f"Event {event.name} (frame {event.frame_id}) -> state machine input {idx}")
+        self.forwarded += 1
+        sm.process_input(idx)
+
+
+class VideoInterface(EventRouter):
+    """
+    Zone events for the state machine: ``{zone}in`` / ``{zone}out``.
+
+    With a ``VideoThread`` the zones are evaluated by a ``ZoneDetector`` in
+    the main chain, on every processed frame and in capture time, and the
+    events reach this object through ``VideoThread.event_emitted``.  The
+    display rate no longer limits zone detection.
+
+    Without a video thread (or when calling ``on_frame_processed``
+    yourself), zones are evaluated on the points passed to
+    ``on_frame_processed``, as before.
+
+    Zone types:
+    - circular: (center_x, center_y, radius)
+    - rectangular: (x1, y1, x2, y2)
+
     Usage:
         interface = VideoInterface(
             video_thread=video_thread,
-            zones={'init_zone': ('circular', (320, 240, 40))}
-        )
+            zones={'init_zone': ('circular', (320, 240, 40))},
+            min_dwell_s=0.0)
         interface.connect_state_machine(state_machine)
-        video_thread.frame_processed.connect(interface.on_frame_processed)
-    
-    The interface monitors the video thread's frame_processed signal and generates
-    state machine events when tracked objects cross zone boundaries.
     """
-    
+
+    _instances = 0
+
     def __init__(self,
-                 video_thread: VideoThread,
+                 video_thread: Optional[VideoThread] = None,
                  zones: Optional[Dict[str, Tuple[str, tuple]]] = None,
                  event_offset: int = 0,
                  debug: bool = False,
-                 parent: Optional[QObject] = None):
+                 parent: Optional[QObject] = None,
+                 min_dwell_s: float = 0.0):
         """
-        Initialize the video interface.
-        
         Args:
-            video_thread: VideoThread instance to monitor for video events
-            zones: Dictionary mapping zone names to zone specifications.
-                  Each zone is specified as: (zone_type, coordinates)
-                  - For circular zones: ('circular', (center_x, center_y, radius))
-                  - For rectangular zones: ('rectangular', (x1, y1, x2, y2))
-                  Example: {'init_zone': ('circular', (320, 240, 40)),
-                           'left_port': ('rectangular', (100, 100, 200, 300))}
-            event_offset: Starting index for event numbering (default 0).
-                         Use this when combining with other input sources to avoid
-                         event index collisions.
-            debug: Enable debug output
-            parent: Parent QObject
+            video_thread: VideoThread whose main chain evaluates the zones.
+            zones: ``{name: (zone_type, coordinates)}``, e.g.
+                ``{'init_zone': ('circular', (320, 240, 40)),
+                'left_port': ('rectangular', (100, 100, 200, 300))}``.
+            event_offset: index of the first event (when other inputs come first).
+            debug: print events.
+            parent: parent QObject.
+            min_dwell_s: time the centroid must stay inside (and outside) a
+                zone before the edge is emitted (capture time; default 0).
         """
-        super().__init__(parent)
-        
-        self.video_thread = video_thread
-        self.debug = debug
-        
-        # Initialize zones and tracking state
+        uses_chain = video_thread is not None and hasattr(video_thread, 'chain')
+        super().__init__(video_thread if uses_chain else None, [], event_offset, debug, parent)
         self.zones = {}
-        self.previous_zone_states = {}  # Initialize before adding zones
-        
-        # State machine reference
-        self.state_machine = None
-        self.event_mapping: Dict[str, int] = {}
-        
-        # Add zones if provided
-        if zones is not None:
-            for zone_name, (zone_type, coords) in zones.items():
-                self.add_zone(zone_name, zone_type, coords)
-        
-        # Create event mapping: each zone gets 'in' and 'out' events
-        self.events = {}
-        event_index = event_offset  # Start from the provided offset
-        for zone_name in self.zones.keys():
-            self.events[f'{zone_name}in'] = event_index
-            event_index += 1
-            self.events[f'{zone_name}out'] = event_index
-            event_index += 1
-        
-        # Connect to video thread's frame_processed signal
-        if self.video_thread is not None:
-            self.video_thread.frame_processed.connect(self.on_frame_processed)
-            
+        self.previous_zone_states = {}
+        self.detector = None
+        if uses_chain:
+            VideoInterface._instances += 1
+            name = 'zones' if not video_thread.chain.has_module('zones') else f'zones{VideoInterface._instances}'
+            self.detector = ZoneDetector(min_dwell_s=min_dwell_s, source=video_thread.kinematics.name,
+                                         name=name)
+        self._local_detector = ZoneDetector(min_dwell_s=min_dwell_s, source='', name='zones')
+        self.video_thread = video_thread
+        for zone_name, (zone_type, coords) in (zones or {}).items():
+            self.add_zone(zone_name, zone_type, coords)
+        # Event numbering is fixed at construction (zones added later are
+        # evaluated but have no state-machine event).
+        self._number_inputs(list(self.zones))
+        if uses_chain:
+            video_thread.add_module(self.detector)
         if self.debug:
             print(f"VideoInterface initialized with {len(self.zones)} zones")
             print(f"Events: {self.events}")
-    
+
+    def _detector_update(self, **params):
+        if self.detector is not None:
+            self.video_thread.update_module(self.detector.name, **params) \
+                if self.video_thread.chain.has_module(self.detector.name) else self.detector.update(**params)
+        self._local_detector.update(**params)
+
     def add_zone(self, zone_name: str, zone_type: str, coords: tuple):
         """
-        Add a zone for monitoring.
-        
+        Add (or move) a zone.
+
         Args:
             zone_name: Name of the zone (e.g., 'init_zone', 'left_port')
-            zone_type: Type of zone ('circular' or 'rectangular')
-            coords: Coordinates defining the zone
-                   - For circular: (center_x, center_y, radius)
-                   - For rectangular: (x1, y1, x2, y2)
-        
+            zone_type: 'circular' or 'rectangular'
+            coords: (center_x, center_y, radius) or (x1, y1, x2, y2)
+
         Raises:
             ValueError: If zone_type is invalid or coordinates are malformed
         """
-        if zone_type not in ['circular', 'rectangular']:
-            raise ValueError(f"Invalid zone type '{zone_type}'. Must be 'circular' or 'rectangular'")
-        
-        if zone_type == 'circular':
-            if len(coords) != 3:
-                raise ValueError(f"Circular zone requires 3 coordinates (center_x, center_y, radius), got {len(coords)}")
-        elif zone_type == 'rectangular':
-            if len(coords) != 4:
-                raise ValueError(f"Rectangular zone requires 4 coordinates (x1, y1, x2, y2), got {len(coords)}")
-        
-        self.zones[zone_name] = {
-            'type': zone_type,
-            'coords': coords
-        }
-        
-        # Initialize previous state
+        check_zone(zone_type, coords)
+        self.zones[zone_name] = {'type': zone_type, 'coords': coords}
         if zone_name not in self.previous_zone_states:
             self.previous_zone_states[zone_name] = False
-        
+        self._detector_update(add_zone=(zone_name, zone_type, tuple(coords)))
         if self.debug:
             print(f"Added {zone_type} zone '{zone_name}' with coords {coords}")
-    
+
     def remove_zone(self, zone_name: str):
-        """
-        Remove a zone from monitoring.
-        
-        Args:
-            zone_name: Name of the zone to remove
-        """
+        """Stop monitoring *zone_name*."""
         if zone_name in self.zones:
             del self.zones[zone_name]
-            del self.previous_zone_states[zone_name]
+            self.previous_zone_states.pop(zone_name, None)
+            self._detector_update(remove_zone=zone_name)
             if self.debug:
                 print(f"Removed zone '{zone_name}'")
-    
-    def get_events(self) -> Dict[str, int]:
-        """
-        Get the event mapping created by this interface.
-        
-        Returns:
-            Dictionary mapping event names to sequential indices.
-            Each zone creates two events: '{zone}in' and '{zone}out'.
-        """
-        return self.events.copy()
-    
-    def connect_state_machine(self, state_machine):
-        """
-        Connect the interface to a state machine.
-        
-        This establishes bidirectional communication where video zone crossings
-        trigger state machine events.
-        
-        Args:
-            state_machine: StateMachine instance to connect to
-        """
-        self.state_machine = state_machine
-        self.event_mapping = self.get_events()
-        
-        if self.debug:
-            print(f"Connected to state machine with {len(self.event_mapping)} events")
-    
-    def disconnect_state_machine(self):
-        """Disconnect from the current state machine."""
-        self.state_machine = None
-        self.event_mapping.clear()
-        
-        if self.debug:
-            print("Disconnected from state machine")
-    
+
+    def on_activated(self):
+        self._detector_update(rearm=True)
+
     def point_in_zone(self, point: Tuple[int, int], zone_name: str) -> bool:
-        """
-        Check if a point is inside a zone.
-        
-        Args:
-            point: (x, y) coordinates of the point
-            zone_name: Name of the zone to check
-        
-        Returns:
-            True if point is inside the zone, False otherwise
-        """
-        if zone_name not in self.zones:
+        """True if *point* (x, y) is inside zone *zone_name* (negative coordinates: never)."""
+        zone = self.zones.get(zone_name)
+        if zone is None:
             return False
-        
-        zone = self.zones[zone_name]
-        x, y = point
-        
-        # Handle invalid points (from tracking failures)
-        if x < 0 or y < 0:
-            return False
-        
-        if zone['type'] == 'circular':
-            center_x, center_y, radius = zone['coords']
-            distance = np.sqrt((x - center_x)**2 + (y - center_y)**2)
-            return distance <= radius
-        
-        elif zone['type'] == 'rectangular':
-            x1, y1, x2, y2 = zone['coords']
-            return x1 <= x <= x2 and y1 <= y <= y2
-        
-        return False
-    
-    def on_frame_processed(self, timestamp: float, frame: np.ndarray, points: Tuple):
+        return point_in_zone(point[0], point[1], zone['type'], zone['coords'])
+
+    def on_frame_processed(self, timestamp: float, frame: np.ndarray, points: Tuple, *args):
         """
-        Handle frame processed signal from video thread.
-        
-        This is the main callback that checks for zone crossings and generates
-        state machine events. Called automatically when connected to video thread.
-        
-        Args:
-            timestamp: Frame timestamp
-            frame: Processed video frame (not used, but kept for signal compatibility)
-            points: Tuple of tracked points, typically (centroid,)
-        
-        Note that the signal may have additional parameters not used here.
+        Evaluate the zones on *points* (only without a video thread's main chain;
+        with one, zones are evaluated in the chain and this does nothing).
         """
-        if not self.state_machine or not self.state_machine.is_active:
+        if self.detector is not None:
             return
+        sm = self.state_machine
+        if not sm or not sm.is_active:
+            self._sm_was_active = False
+            return
+        if not self._sm_was_active:
+            self._sm_was_active = True
+            self._local_detector.update(rearm=True)
+        frame_id = -1
         if probes.enabled:
             frame_id = probes.frame_for_timestamp(timestamp)
             probes.set_context(frame_id)
             probes.stamp('slot', frame_id)
-
-        # Only process if we have valid tracking data
-        if not points or len(points) == 0:
+        if not points:
             return
-        
-        # Get the first tracked point (typically the centroid)
-        tracked_point = points[0]
-        
-        # Check each zone for entry/exit
-        for zone_name in self.zones.keys():
-            is_in_zone = self.point_in_zone(tracked_point, zone_name)
-            was_in_zone = self.previous_zone_states[zone_name]
-            
-            # Detect rising edge (entered zone)
-            if is_in_zone and not was_in_zone:
-                event_name = f'{zone_name}in'
-                if event_name in self.event_mapping:
-                    event_index = self.event_mapping[event_name]
-                    if self.debug:
-                        print(f"Zone entry detected: {zone_name} at {tracked_point}, triggering event {event_index}")
-                    self.state_machine.process_input(event_index)
-            
-            # Detect falling edge (exited zone)
-            elif not is_in_zone and was_in_zone:
-                event_name = f'{zone_name}out'
-                if event_name in self.event_mapping:
-                    event_index = self.event_mapping[event_name]
-                    if self.debug:
-                        print(f"Zone exit detected: {zone_name} at {tracked_point}, triggering event {event_index}")
-                    self.state_machine.process_input(event_index)
-            
-            # Update previous state
-            self.previous_zone_states[zone_name] = is_in_zone
-    
+        x, y = points[0]
+        obs = Observation(frame_id if frame_id is not None else -1, int(timestamp * 1e9),
+                          x=float(x), y=float(y), valid=bool(x >= 0 and y >= 0))
+        for ev in self._local_detector.process(obs):
+            idx = self.event_mapping.get(ev.name)
+            if idx is not None:
+                if self.debug:
+                    print(f"Zone event {ev.name} at {points[0]}, triggering event {idx}")
+                sm.process_input(idx)
+        self.previous_zone_states.update(self._local_detector.inside())
+
+    def zone_states(self) -> Dict[str, bool]:
+        """Current (debounced) inside/outside state of each zone."""
+        if self.detector is not None:
+            return self.detector.inside()
+        return self._local_detector.inside()
+
     def get_zone_info(self, zone_name: str) -> Optional[Dict]:
-        """
-        Get information about a specific zone.
-        
-        Args:
-            zone_name: Name of the zone
-        
-        Returns:
-            Dictionary with zone information or None if zone doesn't exist
-        """
+        """Zone dict ``{'type', 'coords'}`` or None."""
         return self.zones.get(zone_name)
-    
+
     def get_all_zones(self) -> Dict[str, Dict]:
-        """
-        Get information about all zones.
-        
-        Returns:
-            Dictionary mapping zone names to zone information
-        """
         return self.zones.copy()
-    
+
     def is_point_in_any_zone(self, point: Tuple[int, int]) -> List[str]:
-        """
-        Check which zones contain a given point.
-        
-        Args:
-            point: (x, y) coordinates to check
-        
-        Returns:
-            List of zone names that contain the point
-        """
-        zones_containing_point = []
-        for zone_name in self.zones.keys():
-            if self.point_in_zone(point, zone_name):
-                zones_containing_point.append(zone_name)
-        return zones_containing_point
+        """Names of the zones containing *point*."""
+        return [z for z in self.zones if self.point_in_zone(point, z)]
 
 
 # -- For testing purposes --

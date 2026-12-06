@@ -648,6 +648,91 @@ def sidecar_path(video_path: str) -> str:
     return root + '.frames.csv'
 
 
+class EveryNth:
+    """
+    Recorder ``select``: keep frames with ``frame_id % k == offset``.
+
+    Selection is by frame_id, not by counting arrivals, so dropped frames do
+    not shift which frames are kept (a 210 fps camera with ``k=7`` gives a
+    30 fps copy whose frames stay on the same grid).
+    """
+
+    def __init__(self, k: int, offset: int = 0):
+        if k < 1:
+            raise ValueError("k must be >= 1")
+        self.k = int(k)
+        self.offset = int(offset) % self.k
+
+    def __call__(self, frame_id: int) -> bool:
+        return frame_id % self.k == self.offset
+
+    def count_between(self, a: int, b: int) -> int:
+        """Number of selected frame_ids strictly between *a* and *b*."""
+        if b <= a + 1:
+            return 0
+
+        def upto(n):   # selected ids in [0, n)
+            return (n - self.offset + self.k - 1) // self.k if n > self.offset else 0
+        return upto(b) - upto(a + 1)
+
+
+class CropTransform:
+    """
+    Recorder ``transform``: a fixed-size crop around the tracked animal.
+
+    The center is read from a ``LatestValue`` holding ``(cx, cy)`` (the
+    ``VideoThread`` keeps one, ``tracker_center``, written by the main chain
+    on every tracked frame).  The crop is taken from the raw captured image,
+    clamped inside it (zero-padded if the image is smaller than the crop),
+    so every output frame has the same size.
+
+    ``update_every`` > 1 moves the crop only on frames with ``frame_id %
+    update_every == 0`` (less jitter).  Until a center is known the image
+    center (or ``default_center``) is used.
+
+    Sidecar columns: the crop box (``crop_x``, ``crop_y``, ``crop_w``,
+    ``crop_h``) and the frame_id of the center used (``crop_center_frame_id``,
+    -1 if none).
+    """
+
+    columns = ('crop_x', 'crop_y', 'crop_w', 'crop_h', 'crop_center_frame_id')
+
+    def __init__(self, size, center, update_every: int = 1, default_center=None):
+        self.w, self.h = (size, size) if np.isscalar(size) else (int(size[0]), int(size[1]))
+        self.center = center
+        self.update_every = max(1, int(update_every))
+        self.default_center = default_center
+        self._box = None
+        self._center_fid = -1
+
+    def _new_box(self, shape, frame_id):
+        H, W = shape[:2]
+        item = self.center.read() if self.center is not None else None
+        if item is not None and item.value is not None:
+            cx, cy = item.value
+            self._center_fid = -1 if item.frame_id is None else int(item.frame_id)
+        else:
+            cx, cy = self.default_center if self.default_center is not None else (W / 2.0, H / 2.0)
+            self._center_fid = -1
+        x0 = int(round(cx - self.w / 2.0))
+        y0 = int(round(cy - self.h / 2.0))
+        x0 = max(0, min(max(0, W - self.w), x0))
+        y0 = max(0, min(max(0, H - self.h), y0))
+        self._box = (x0, y0, self.w, self.h)
+
+    def __call__(self, image, msg):
+        fid = msg.frame_id if msg.frame_id is not None else 0
+        if self._box is None or fid % self.update_every == 0:
+            self._new_box(image.shape, fid)
+        x0, y0, w, h = self._box
+        crop = image[y0:y0 + h, x0:x0 + w]
+        if crop.shape[0] != h or crop.shape[1] != w:
+            padded = np.zeros((h, w) + image.shape[2:], dtype=image.dtype)
+            padded[:crop.shape[0], :crop.shape[1]] = crop
+            crop = padded
+        return np.ascontiguousarray(crop), (x0, y0, w, h, self._center_fid)
+
+
 class RecordWorker:
     """Reads from a subscription queue, writes frames via FFMPEG subprocess.
 
@@ -672,6 +757,12 @@ class RecordWorker:
     counted per file and in ``dropped_count``, and a warning is printed when a
     file closes with drops.
 
+    Optional ``select(frame_id) -> bool`` keeps only some frames (e.g.
+    ``EveryNth(7)`` for a 30 fps copy of a 210 fps camera; drops are then
+    counted among selected frames only), and ``transform(image, msg) ->
+    (image, extra)`` changes each written frame (e.g. ``CropTransform``);
+    ``transform.columns`` names the *extra* values added to the sidecar.
+
     The default queue holds 420 frames (2 s at 210 fps).  Memory is only used
     when the encoder falls behind: about 1.5 MB per 1440x1080 frame, so up to
     ~650 MB in the worst case.
@@ -684,8 +775,12 @@ class RecordWorker:
         queue_size: int = 420,
         stop_grace: float = 0.1,
         write_sidecar: bool = True,
+        select=None,
+        transform=None,
     ):
         self.name = name
+        self.select = select
+        self.transform = transform
         self.running: bool = True
         self.stop_grace = stop_grace
         self._ffmpeg_process: Optional[subprocess.Popen] = None
@@ -824,12 +919,12 @@ class RecordWorker:
         try:
             cur.sidecar_file = open(sidecar_path(cur.filepath), 'w', newline='')
             cur.sidecar = csv.writer(cur.sidecar_file)
-            cur.sidecar.writerow(SIDECAR_COLUMNS)
+            cur.sidecar.writerow(SIDECAR_COLUMNS + tuple(getattr(self.transform, 'columns', ())))
         except OSError as e:
             print(f"[RecordWorker] Could not open sidecar for {cur.filepath}: {e}")
             cur.sidecar_file = cur.sidecar = None
 
-    def _write_sidecar_row(self, cur: _RecordingSession, msg: WorkerResult):
+    def _write_sidecar_row(self, cur: _RecordingSession, msg: WorkerResult, extra=()):
         if cur.sidecar is None:
             return
         m = msg.meta
@@ -838,7 +933,7 @@ class RecordWorker:
             _blank(m.get('camera_frame_id')), _blank(m.get('t_capture_ns')),
             _blank(m.get('t_capture_source')), _blank(m.get('t_arrival_ns')),
             _blank(m.get('hw_timestamp_ns')), repr(msg.timestamp),
-        ))
+        ) + tuple(_blank(v) for v in (extra or ())))
 
     def _close_current(self):
         self.release_writer()
@@ -897,18 +992,34 @@ class RecordWorker:
         frame = msg.data.get('frame')
         if frame is None:
             return
+        fid = msg.frame_id
+        if self.select is not None and fid is not None and not self.select(fid):
+            return
+        extra = ()
+        if self.transform is not None:
+            frame, extra = self.transform(frame, msg)
         if not self.write_frame(ts, frame):
             cur.failed = True
             return
         cur.written += 1
-        fid = msg.frame_id
         if fid is not None:
             if cur.last_frame_id is not None and fid > cur.last_frame_id + 1:
-                gap = fid - cur.last_frame_id - 1
+                gap = self._missing_between(cur.last_frame_id, fid)
                 cur.dropped += gap
                 self.dropped_count += gap
             cur.last_frame_id = fid
-        self._write_sidecar_row(cur, msg)
+        self._write_sidecar_row(cur, msg, extra)
+
+    def _missing_between(self, a: int, b: int) -> int:
+        """Frames that should have been written between frame_ids *a* and *b*."""
+        if self.select is None:
+            return b - a - 1
+        count = getattr(self.select, 'count_between', None)
+        if count is not None:
+            return count(a, b)
+        if b - a > 100_000:   # don't scan absurd gaps
+            return b - a - 1
+        return sum(1 for f in range(a + 1, b) if self.select(f))
 
     def run(self):
         self._thread_started = True

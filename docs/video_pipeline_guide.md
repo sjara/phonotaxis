@@ -761,6 +761,140 @@ With `--log`, it reproduces the latest-value pairings recorded in a previous log
 
 ---
 
+## Observations, Detectors, Task Logic and Events
+
+The main chain of every `VideoThread` is:
+
+```
+tracker -> kinematics -> [detectors / control mappers added with add_module]
+              │ Observation per frame
+              └─> observations topic ──async lossless──> task logic (add_task)
+events (detectors + tasks) -> EventSink -> VideoThread.event_emitted (queued to the GUI thread)
+                                         -> EventRouter / VideoInterface -> state machine
+```
+
+There are three layers, each with a data contract:
+- **Perception** (framework, task-agnostic) produces an `Observation`.
+- **Task logic** (paradigm) produces a `TaskOutput`.
+- **Outputs**: events and control values.
+
+### `Observation` and `Kinematics`
+
+`Kinematics` (`phonotaxis/kinematics.py`) turns the tracker output into one `Observation` per
+frame:
+- `frame_id`, `t_capture_ns`, `t_capture_source`;
+- `x`, `y`, `orientation`, `area`;
+- `velocity` (px/s), `heading`, `angular_velocity` (rad/s);
+- `dt` (s since the previous tracked sample);
+- `valid` (false when nothing was tracked).
+
+It replaces the copies of the kinematics in the `ptparadigms` processors.
+
+- **Time base** (`dt_mode`):
+  - `'timestamp'` (default) uses the frames' capture times, i.e. the measured frame interval.
+  - `'nominal'` uses `frame_id` gaps × 1/fps. It is only valid for a camera with a fixed
+    interval; FLIR cameras do not qualify.
+
+  Velocities are differences over the time since the last *tracked* sample, so skipped,
+  dropped or untracked frames don't distort them.
+- **Smoothing:** a moving average over `smoothing_window` tracked samples (default 10).
+- **Changing settings:** `video_thread.set_kinematics(smoothing_window=..., dt_mode=...,
+  reset=True)`. The settings are saved as attributes of `/videoTracking`.
+- **Numba:** the numeric core is compiled with `@njit(nogil=True)` when Numba is installed
+  (about 1 µs per frame) and runs as plain Python otherwise (about 8 µs).
+
+### Detectors and control (`phonotaxis/detectors.py`)
+
+Detectors are configured, not subclassed. Each one runs inline (`video_thread.add_module(det)`)
+or inside task logic (`det.process(obs)`). Edges are computed in capture time:
+- `{name}in` and `{name}out`;
+- `min_dwell_s`: the edge is emitted on the frame that completes the dwell, and `t_onset_ns`
+  marks where the level changed;
+- with no dwell, a visit that lasts one frame still gives `in` and `out`.
+
+| Class | What it does |
+|---|---|
+| `ZoneDetector(zones, min_dwell_s)` | Circular and rectangular zones (the geometry from `VideoInterface`); frames where nothing is tracked count as outside |
+| `ThresholdDetector(name, ranges, hysteresis, min_dwell_s)` | Every listed `Observation` variable inside its `(low, high)` range, with hysteresis; `.active` is the level |
+| `ControlMapper(param, variable, mapping, ...)` | One variable (or `target_distance` / `target_bearing` once a target is set) mapped linearly or through a table; writes `{param: value}` to a `LatestValue` with the frame's id and capture time |
+
+### Task logic (`phonotaxis/task.py`)
+
+```python
+from phonotaxis.task import TaskLogic
+from phonotaxis.pipeline import Event, TaskOutput
+
+class MyTask(TaskLogic):
+    name = 'mytask'
+    def declare_events(self):            # for the StateMatrix inputs
+        return ['Goalin', 'Goalout']
+    def on_reset(self, trial=None):      # a command: task.command('reset', trial=3)
+        self.points = 0.0
+    def step(self, obs):                 # obs.t_capture_s only, never the wall clock
+        ...
+        return TaskOutput(obs.frame_id, obs.t_capture_ns, events, vars={'points': self.points})
+
+video_thread.add_task(MyTask())          # async lossless: every observation, in order
+router = EventRouter(video_thread, inputs=['Goal'])
+router.connect_state_machine(controller.state_machine)
+```
+
+- **Edge detection and latches** (fire once, dwell) belong in the task, not the GUI.
+- **Events are emitted without checking the state machine's current state.** The state matrix
+  decides which events matter in which state.
+- **Commands** (`task.command(name, **kw)`):
+  - thread-safe;
+  - applied before the next observation;
+  - recorded with the `frame_id` from which they took effect.
+- **Batching:** the outputs do not depend on how observations are batched (tested).
+- **Display:** `video_thread.task_updated(name, TaskOutput)` is emitted at the display rate for
+  plots. `video_thread.task_output(name)` returns the newest output with its frame and age.
+- **Saved data:** `append_to_file` writes:
+  - `/videoTracking/events`: every event, with `frame_id`, `t_capture_ns`, `t_onset_ns`,
+    `source` and `t_emit_ns`;
+  - `/videoTracking/tasks/<name>`: one row per observation (`frame_id`, `t_capture_ns`, the
+    task's `vars`), plus `commands/`.
+
+### Events to the state machine
+
+The `EventSink` records every event and passes it on. In this version
+`VideoThread.event_emitted` carries each event to the GUI thread as a queued Qt signal, one
+per event (events are rare). There it is forwarded to the state machine:
+- `EventRouter(video_thread, inputs, event_offset)` numbers `{input}in` and `{input}out` with
+  the `StateMatrix` convention. It forwards only while the state machine is active.
+- `VideoInterface` is an `EventRouter` whose zones are evaluated by a `ZoneDetector` in the
+  main chain. Zones are checked on every processed frame instead of at the display rate.
+  - The API is unchanged: `add_zone`, `get_events`, `connect_state_machine`, `zones`.
+  - When the state machine starts, the zones are re-armed, so an animal already inside gives
+    an `in`, as before.
+  - Without a video thread, `on_frame_processed(t, frame, points)` evaluates the zones on the
+    given points, as before.
+
+Branch 4 replaces the Qt hop with `post_event` to a state machine on its own thread.
+
+### Recorders: `select` and `transform`
+
+`RecordWorker(select=..., transform=...)` and `video_thread.add_recorder(name, select,
+transform)`:
+- **`EveryNth(k)`** keeps frames with `frame_id % k == 0`, for example a 30 fps copy of a
+  210 fps camera. Selection is by `frame_id`, so drops don't shift the grid, and drops are
+  counted among the selected frames only.
+- **`CropTransform(size, video_thread.tracker_center, update_every=1)`** crops the raw image
+  around the last tracked centroid.
+  - The crop is clamped inside the image, and zero-padded if needed, so every frame has the
+    same size.
+  - The sidecar gets `crop_x`, `crop_y`, `crop_w`, `crop_h` and `crop_center_frame_id`.
+
+```python
+video_thread.record_worker.select = EveryNth(7)                       # full frame, 30 fps
+crop = video_thread.add_recorder('crop', transform=CropTransform(480, video_thread.tracker_center,
+                                                                 update_every=7))
+video_thread.start_recording(full_path, fps=30)
+crop.start_recording(crop_path, fps=210)
+```
+
+---
+
 ## Frame IDs, Capture Time and Drops
 
 ### Frame identity
@@ -957,8 +1091,12 @@ test.
 |---|---|
 | `phonotaxis.videosource` | `VideoSource`, `CV2VideoSource` |
 | `phonotaxis.resultbus` | `WorkerResult`, `ResultBus`, `ResultRingBuffer`, `SharedBuffer` |
-| `phonotaxis.videoworkers` | `CaptureWorker`, `FileCaptureWorker`, `ContourTracker`, `ProcessWorker`, `RecordWorker` |
-| `phonotaxis.videomodule` | `VideoThread`, `VideoInterface`, `VideoThreadBlackDetect` |
+| `phonotaxis.videoworkers` | `CaptureWorker`, `FileCaptureWorker`, `ContourTracker`, `ProcessWorker`, `RecordWorker`, `EveryNth`, `CropTransform` |
+| `phonotaxis.videomodule` | `VideoThread`, `EventRouter`, `VideoInterface`, `VideoThreadBlackDetect` |
+| `phonotaxis.pipeline` | `Module`, `MainChain`, `AsyncLatest`, `AsyncLossless`, `FrameLog`, `Observation`, `Event`, `TaskOutput`, `EventSink` |
+| `phonotaxis.kinematics` | `Kinematics`, `KinematicsState`, `kinematics_core` |
+| `phonotaxis.detectors` | `ZoneDetector`, `ThresholdDetector`, `EdgeDetector`, `ControlMapper` |
+| `phonotaxis.task` | `TaskLogic`, `run_task` |
 
 For the full state-machine and paradigm-file structure, see:
 - [`docs/state_matrix_guide.md`](state_matrix_guide.md) — event/transition model

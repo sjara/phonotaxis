@@ -5,11 +5,15 @@ End-to-end latency test: LED in the camera's view -> tone from the sound card.
 An Arduino output drives an LED that the camera sees.  At random intervals
 the LED is switched on.  A brightness detector on the video (a ProcessWorker,
 like any paradigm worker) reports a point inside a video zone while the LED is
-lit, so the event travels the same path as a real zone event today:
+lit.  Two event paths can be measured (``--path``):
 
-    camera -> capture thread -> worker thread -> VideoThread -> Qt queue
-    -> GUI thread: VideoInterface zone edge -> StateMachine.process_input
-    -> integerOutput -> sound player.play() -> sound card
+    chain (default, branch 3): camera -> capture thread -> main chain
+        (inline LED detector -> edge event) -> Qt queued signal
+        -> GUI thread: EventRouter -> StateMachine.process_input
+        -> integerOutput -> sound player.play() -> sound card
+    legacy: camera -> capture thread -> worker thread -> VideoThread display
+        tick -> Qt queue -> GUI thread: VideoInterface zone edge
+        -> StateMachine.process_input -> integerOutput -> play() -> sound card
 
 Measure physically with an oscilloscope (or a 2-channel line-in): channel 1
 on the Arduino LED pin, channel 2 on the sound card output.  The onset-to-onset
@@ -45,12 +49,14 @@ from PyQt6.QtCore import QTimer  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from phonotaxis import config  # noqa: E402
-from phonotaxis.resultbus import SharedBuffer  # noqa: E402
+from phonotaxis.resultbus import SharedBuffer, WorkerResult  # noqa: E402
 from phonotaxis.soundmodule import Sound, create_player  # noqa: E402
 from phonotaxis.statemachine import StateMachine  # noqa: E402
 from phonotaxis.statematrix import StateMatrix  # noqa: E402
 from phonotaxis.timing import now_ns, probes, summarize_ms  # noqa: E402
-from phonotaxis.videomodule import VideoInterface, VideoThread  # noqa: E402
+from phonotaxis.videomodule import EventRouter, VideoInterface, VideoThread  # noqa: E402
+from phonotaxis.detectors import EdgeDetector  # noqa: E402
+from phonotaxis.pipeline import Module  # noqa: E402
 from phonotaxis.videoworkers import ProcessWorker  # noqa: E402
 
 TONE_ID = 1
@@ -78,6 +84,25 @@ class BrightnessDetector:
         return {'frame': frame, 'points': (point,)}
 
 
+class LedModule(Module):
+    """Inline main-chain version: the same brightness test, edges as events."""
+    name = 'led'
+
+    def __init__(self, detector):
+        self.detector = detector
+        self.edge = EdgeDetector('led', source='led')
+
+    def step(self, packet):
+        f = packet.frame
+        msg = WorkerResult(f.wall_time, {'frame': f.image}, 'capture', frame_id=f.frame_id,
+                           meta={'t_capture_ns': f.t_capture_ns})
+        lit = self.detector(msg)['points'][0][0] >= 0
+        ev = self.edge.update(lit, f.frame_id, f.t_capture_ns)
+        if ev is not None:
+            packet.events.append(ev)
+        return lit
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--source', required=True, help='cv2:N, aravis:N or pyspin:N')
@@ -92,6 +117,8 @@ def main():
     p.add_argument('--tone', type=float, nargs=2, default=(4000.0, 0.05), metavar=('FREQ', 'DUR'))
     p.add_argument('--out', default='e2e_latency.csv')
     p.add_argument('--preview', action='store_true', help='Only print the ROI brightness; no trials')
+    p.add_argument('--path', choices=('chain', 'legacy'), default='chain',
+                   help='Event path to measure (see the description)')
     args = p.parse_args()
     roi = tuple(int(v) for v in args.roi.split(','))
 
@@ -108,9 +135,12 @@ def main():
         source.set_fps(args.fps)
     vt = VideoThread(source, tracking=False)
     detector = BrightnessDetector(roi, args.threshold)
-    worker = ProcessWorker(detector, SharedBuffer(), name='led_detector',
-                           bus=vt.result_bus, subscribe_to='capture', latest_only=True)
-    vt.add_process_worker(worker)
+    if args.path == 'chain':
+        vt.add_module(LedModule(detector))
+    else:
+        worker = ProcessWorker(detector, SharedBuffer(), name='led_detector',
+                               bus=vt.result_bus, subscribe_to='capture', latest_only=True)
+        vt.add_process_worker(worker)
 
     player = create_player()
     tone = Sound(args.tone[1], getattr(config, 'ALSA_SAMPLERATE', 44100)
@@ -128,9 +158,12 @@ def main():
     sm.set_state_outputs(sm_def.get_outputs())
     sm.set_integer_outputs(sm_def.get_integer_outputs())
 
-    vi = VideoInterface(zones={'led': ('circular', roi)})
+    if args.path == 'chain':
+        vi = EventRouter(vt, inputs=['led'])
+    else:
+        vi = VideoInterface(zones={'led': ('circular', roi)})
+        vt.frame_processed.connect(vi.on_frame_processed)
     vi.connect_state_machine(sm)
-    vt.frame_processed.connect(vi.on_frame_processed)
 
     trials = []          # dicts per trial
     play_times = []
@@ -182,9 +215,10 @@ def main():
         for key in ('led_cmd_to_t_capture_ms', 'led_cmd_to_play_ms'):
             v = np.array([r[key] for r in rows if r[key] is not None])
             print(f"  {key:26s} {summarize_ms(v)}")
-        for hop, v in probes.hops(['arrival', 'led_detector.start', 'led_detector.end',
-                                   'emit', 'slot', 'statemachine.input', 'sound.play',
-                                   'sound.play_returned']).items():
+        chain = (['arrival', 'main.start', 'main.end', 'event.ledin'] if args.path == 'chain'
+                 else ['arrival', 'led_detector.start', 'led_detector.end', 'emit'])
+        for hop, v in probes.hops(chain + ['slot', 'statemachine.input', 'sound.play',
+                                           'sound.play_returned']).items():
             print(f"  {hop:44s} {summarize_ms(v)}")
         print("Drops:", vt.drop_counts())
         print("Compare led_cmd_to_play_ms with the oscilloscope's LED-to-sound delay: the difference"

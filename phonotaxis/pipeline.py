@@ -130,6 +130,60 @@ class Tagged:
     source: str = ''
 
 
+@dataclass
+class Observation:
+    """
+    What perception knows about the animal on one frame (task-agnostic).
+
+    Positions are pixels, angles radians, velocities px/s and rad/s, computed
+    from the frames' capture times (see ``kinematics.Kinematics``).  When
+    nothing was tracked ``valid`` is False, ``x``/``y`` are -1 and the
+    velocities are 0.
+    """
+    frame_id: int
+    t_capture_ns: int
+    t_capture_source: int = -1
+    x: float = -1.0
+    y: float = -1.0
+    orientation: float = 0.0
+    area: float = 0.0
+    velocity: float = 0.0
+    heading: float = 0.0
+    angular_velocity: float = 0.0
+    dt: float = math.nan          # s since the previous tracked sample (NaN: none)
+    valid: bool = False
+
+    @property
+    def t_capture_s(self) -> float:
+        return self.t_capture_ns * 1e-9
+
+
+@dataclass
+class Event:
+    """
+    A discrete event for the state machine (``{input}in`` / ``{input}out``).
+
+    It carries the frame it was detected on.  With a minimum dwell time the
+    event is emitted on the frame that completes the dwell; ``t_onset_ns`` is
+    the capture time of the frame where the condition started.
+    """
+    name: str
+    frame_id: int
+    t_capture_ns: int
+    source: str = ''
+    t_onset_ns: Optional[int] = None
+
+
+@dataclass
+class TaskOutput:
+    """Output of task logic for one observation: events, control values, task variables."""
+    frame_id: int
+    t_capture_ns: int
+    events: List[Event] = field(default_factory=list)
+    control: Dict[str, float] = field(default_factory=dict)
+    vars: Dict[str, Any] = field(default_factory=dict)
+
+
 def _frame_of(item):
     """(frame_id, t_capture_ns) of an item: attributes, or keys of a dict."""
     if isinstance(item, dict):
@@ -290,9 +344,93 @@ class Topic:
             self._subs.append(s)
         return s
 
+    def subscribe_callback(self, fn: Callable[[Any], None]) -> Callable:
+        """Call *fn(item)* on the publisher's thread for every item (must be fast)."""
+        s = _CallbackSubscription(fn, self.name)
+        with self._lock:
+            self._subs.append(s)
+        return fn
+
     def publish(self, item) -> None:
         for s in self._subs:      # list replaced only under lock; iteration is safe
             s.put(item)
+
+
+class _CallbackSubscription:
+    def __init__(self, fn, name):
+        self.fn = fn
+        self.name = name
+        self.errors = 0
+
+    def put(self, item) -> None:
+        try:
+            self.fn(item)
+        except Exception as e:   # a broken listener must not stop the publisher
+            self.errors += 1
+            if self.errors == 1:
+                warnings.warn(f"[{self.name}] callback failed: {type(e).__name__}: {e}",
+                              RuntimeWarning, stacklevel=2)
+
+
+class EventSink:
+    """
+    Collects the events of one camera's pipeline (detectors and task logic).
+
+    ``emit`` records every event in ``log`` (with the time it was emitted)
+    and passes it to the listeners on the caller's thread.  In this version
+    the ``VideoThread`` listener forwards events to the GUI thread with a
+    queued Qt signal.
+    """
+
+    def __init__(self):
+        self.log: List[tuple] = []     # (Event, t_emit_ns)
+        self._listeners: List[Callable[[Event], None]] = []
+        self._lock = threading.Lock()
+        self.listener_errors = 0
+
+    def add_listener(self, fn: Callable[[Event], None]) -> None:
+        with self._lock:
+            self._listeners = self._listeners + [fn]
+
+    def remove_listener(self, fn: Callable[[Event], None]) -> None:
+        with self._lock:
+            self._listeners = [f for f in self._listeners if f is not fn]
+
+    def emit(self, events: Sequence[Event]) -> None:
+        if not events:
+            return
+        t = now_ns()
+        with self._lock:
+            self.log.extend((e, t) for e in events)
+            listeners = self._listeners
+        for e in events:
+            probes.stamp(f'event.{e.name}', e.frame_id, t)
+            for fn in listeners:
+                try:
+                    fn(e)
+                except Exception as ex:
+                    self.listener_errors += 1
+                    if self.listener_errors == 1:
+                        warnings.warn(f"event listener failed: {type(ex).__name__}: {ex}",
+                                      RuntimeWarning, stacklevel=2)
+
+    def events(self) -> List[Event]:
+        with self._lock:
+            return [e for e, _ in self.log]
+
+    def save(self, h5group) -> None:
+        """Write the event log as columns (name, frame_id, t_capture_ns, t_onset_ns, source, t_emit_ns)."""
+        import h5py
+        with self._lock:
+            log = list(self.log)
+        sd = h5py.string_dtype()
+        h5group.create_dataset('name', data=np.array([e.name for e, _ in log], dtype=object), dtype=sd)
+        h5group.create_dataset('source', data=np.array([e.source for e, _ in log], dtype=object), dtype=sd)
+        h5group.create_dataset('frame_id', data=np.array([e.frame_id for e, _ in log], dtype=np.int64))
+        h5group.create_dataset('t_capture_ns', data=np.array([e.t_capture_ns for e, _ in log], dtype=np.int64))
+        h5group.create_dataset('t_onset_ns', data=np.array(
+            [-1 if e.t_onset_ns is None else e.t_onset_ns for e, _ in log], dtype=np.int64))
+        h5group.create_dataset('t_emit_ns', data=np.array([t for _, t in log], dtype=np.int64))
 
 
 # ---------------------------------------------------------------------------
@@ -453,7 +591,7 @@ class AsyncLossless(_AsyncBase):
         self._sub = source.subscribe_lossless(capacity)
         self.batches = 0
         self.max_batch = 0
-        self.lag_warning_ns = int(lag_warning_ms * 1e6)
+        self.lag_warning_ns = lag_warning_ms * 1e6   # float: inf disables
         self.lag_warnings = 0
         self._next_lag_warn = 0.0
 
@@ -713,6 +851,7 @@ class MainChain:
         self.modules: List[Module] = []
         self.sinks: List[Callable] = []
         self.latest_sources: Dict[str, AsyncLatest] = {}
+        self._build_lock = threading.Lock()
         self.output = Topic(name)
         self.last_packet = LatestValue()
 
@@ -732,18 +871,30 @@ class MainChain:
     # -- building ------------------------------------------------------------
 
     def add(self, module: Module) -> Module:
-        """Connect *module* inline (runs on every processed frame, in order)."""
-        if any(m.name == module.name for m in self.modules):
-            raise ValueError(f"duplicate module name '{module.name}'")
-        self.modules.append(module)
+        """
+        Connect *module* inline (runs on every processed frame, in order).
+
+        Safe while the chain is running: the module is started and takes
+        effect from the next frame (the module list is replaced, not mutated).
+        """
+        with self._build_lock:
+            if any(m.name == module.name for m in self.modules):
+                raise ValueError(f"duplicate module name '{module.name}'")
+            if self.running:
+                module.start()
+            self.modules = self.modules + [module]
         return module
+
+    def has_module(self, name: str) -> bool:
+        return any(m.name == name for m in self.modules)
 
     def add_parallel(self, modules: Sequence[Module]):
         ForkJoin(modules)   # raises NotImplementedError
 
     def add_sink(self, fn: Callable[[FramePacket], None]) -> None:
         """Call *fn(packet)* after the modules, on the chain thread (must be fast)."""
-        self.sinks.append(fn)
+        with self._build_lock:
+            self.sinks = self.sinks + [fn]
 
     def add_latest_source(self, conn: AsyncLatest) -> None:
         """Allow inline modules to read *conn*'s output with ``packet.read_latest``."""
@@ -839,7 +990,15 @@ class MainChain:
         applied = []
         while self._updates:
             name, params = self._updates.popleft()
-            self.module(name).update(**params)
+            try:
+                self.module(name).update(**params)
+            except Exception as e:   # a bad parameter must not stop the chain
+                if self.fail_fast:
+                    raise
+                self.errors += 1
+                warnings.warn(f"[{self.name}] update of '{name}' {params} failed: "
+                              f"{type(e).__name__}: {e}", RuntimeWarning, stacklevel=2)
+                continue
             applied.append(name)
         return applied
 
@@ -849,7 +1008,8 @@ class MainChain:
         applied = self._apply_updates()
         packet = FramePacket(frame, chain=self)
         probes.stamp(f'{self.name}.start', frame.frame_id, t_start)
-        for m in self.modules:
+        modules = self.modules
+        for m in modules:
             t0 = now_ns()
             try:
                 out = m.step(packet)
@@ -882,7 +1042,7 @@ class MainChain:
         self.last_packet.write(packet, frame.frame_id, frame.t_capture_ns)
         self.output.publish(packet)
         if self.frame_log is not None:
-            self.frame_log.log(self._row(packet, t_start, t_end, applied))
+            self.frame_log.log(self._row(packet, t_start, t_end, applied, modules))
         return packet
 
     def _check_budget(self, total_ns):
@@ -914,7 +1074,7 @@ class MainChain:
                 out[m.name] = round(float(np.nanmean(v[-1000:])) / 1000.0, 3)
         return out
 
-    def _row(self, packet: FramePacket, t_start, t_end, applied) -> dict:
+    def _row(self, packet: FramePacket, t_start, t_end, applied, modules=None) -> dict:
         f = packet.frame
         row = {
             'frame_id': f.frame_id,
@@ -932,7 +1092,9 @@ class MainChain:
             row['error_message'] = packet.error
         if applied:
             row['params_changed'] = True
-        for m in self.modules:
+        if packet.events:
+            row['events'] = len(packet.events)
+        for m in (self.modules if modules is None else modules):
             t = packet.timings.get(m.name)
             if t is not None:
                 row[f'dur_us.{m.name}'] = (t[1] - t[0]) / 1000.0
