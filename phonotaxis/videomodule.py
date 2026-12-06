@@ -46,9 +46,9 @@ class VideoThread(QThread):
     -> any detectors/modules added with ``add_module``.  Observations are
     published on ``observations``; task logic added with ``add_task`` runs on
     them asynchronously and losslessly.  Events from detectors and tasks go to
-    ``events`` (an ``EventSink``) and are re-emitted on ``event_emitted`` in
-    the GUI thread (``EventRouter``/``VideoInterface`` forward them to the
-    state machine).
+    ``events`` (an ``EventSink``); ``EventRouter``/``VideoInterface`` post them
+    to the state machine from the thread that produced them.  They are also
+    re-emitted on ``event_emitted`` in the GUI thread, for displays.
 
     Signals:
         camera_error_signal (str): Emitted when there is an error with the camera.
@@ -648,7 +648,7 @@ def _save_command_log(h5group, command_log):
 
 class EventRouter(QObject):
     """
-    Forward pipeline events (``Event``) to a state machine, in the GUI thread.
+    Forward pipeline events (``Event``) to a state machine, bypassing the GUI thread.
 
     It owns the event numbering of a set of inputs: each input ``name``
     gives the events ``{name}in`` and ``{name}out``, numbered from
