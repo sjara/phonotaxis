@@ -696,6 +696,12 @@ The remaining fixed bias (exposure → timestamp, minimum transfer time) is cali
 with `devel/devel_e2e_latency.py`. Check a camera's timestamps with
 `devel/devel_timestamp_quality.py --source aravis:0` (or `pyspin:0`, `cv2:0`).
 
+**Measured on the rig camera** (FLIR Blackfly S USB3 via `AravisVideoSource`, 210 fps, 5 s,
+2026-12-05): all frames `CAMERA`, no chunk data needed, no drops. Frame interval from hardware
+timestamps 4.765 ms (SD < 0.001 ms, range 4.761–4.769 ms); from host arrival times the same
+mean but SD 0.063 ms (range 4.53–5.09 ms); from `t_capture` SD 0.004 ms (small steps when the
+`ClockMapper` offset updates). Transfer delay above the minimum: mean 0.15 ms, max 0.40 ms.
+
 The other `meta` fields are `t_arrival_ns`, `hw_timestamp_ns`, `camera_frame_id` and
 `source_index` (frame index in a file); unavailable values are `None`.
 
