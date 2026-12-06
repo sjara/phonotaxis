@@ -33,9 +33,12 @@ paradigms.
    - [Stateful strategy example](#stateful-strategy-example)
 8. [Registering a Worker at Runtime](#registering-a-worker-at-runtime)
 9. [VideoSource — Swapping the Camera Backend](#videosource--swapping-the-camera-backend)
-10. [Performance Notes & Tuning](#performance-notes--tuning)
-11. [Benchmark Tool](#benchmark-tool)
-12. [Module Reference](#module-reference)
+10. [Main Chain, Connections and Frame Log](#main-chain-connections-and-frame-log)
+11. [Frame IDs, Capture Time and Drops](#frame-ids-capture-time-and-drops)
+12. [Performance Notes & Tuning](#performance-notes--tuning)
+13. [Benchmark Tool](#benchmark-tool)
+14. [Latency Budget](#latency-budget)
+15. [Module Reference](#module-reference)
 
 ---
 
@@ -52,14 +55,18 @@ bus (`ResultBus`). The `VideoThread` becomes a thin Qt coordinator: it starts/st
 threads and drains result buffers to emit signals on the Qt thread, where they are safe to
 connect to GUI widgets.
 
-**Benchmarked results** (1440×1080, 210 FPS target):
+**Benchmarked results** (`devel/benchmark_videothread.py`, 210 FPS target, 5 s, no recording,
+latency = capture timestamp → `frame_processed` slot; measured 2026-12-03 on the rig PC):
 
-| Configuration | FPS | Drop Rate | Mean Latency | p95 Latency |
-|---|---|---|---|---|
-| Default (no paradigm) | ~206 | 0.17% | 2.30 ms | 2.90 ms |
-| With locomotion paradigm | ~200 | 0.16% | 3.25 ms | 3.87 ms |
+| Configuration | FPS processed | Drop Rate | Mean Latency | p95 | p99 |
+|---|---|---|---|---|---|
+| Default pipeline, synthetic 1440×1080 | 209.2 | 0.10% | 1.58 ms | 1.99 ms | 2.57 ms |
+| Locomotion paradigm, synthetic 1440×1080 | 206.1 | 0.29% | 2.88 ms | 3.38 ms | 6.87 ms |
+| Locomotion paradigm, real 210 FPS rodent video | 208.6 | 0.19% | 3.03 ms | 4.69 ms | 7.67 ms |
 
-Both figures are well within the single-frame interval of 4.76 ms at 210 FPS.
+Mean latency is within the 4.76 ms frame interval at 210 FPS. Recording adds encoder load:
+these runs exclude it because the NVIDIA driver was not loaded at the time of measurement
+(with software `libx264` at 1440×1080 the locomotion run measured 6.6 ms mean).
 
 ---
 
@@ -224,6 +231,9 @@ under the topic name `'capture'` (configurable via the `name` parameter).
 Both workers set a `ready_event` (`threading.Event`) once the source is successfully opened.
 `VideoThread.run()` blocks on this event (5 s timeout) before starting downstream workers.
 
+Every frame they publish carries a `frame_id` and clock metadata; see
+[Frame IDs, Capture Time and Drops](#frame-ids-capture-time-and-drops).
+
 ### ContourTracker
 
 `ContourTracker` is a callable strategy (implements `__call__`) that performs the standard
@@ -300,10 +310,17 @@ loco_worker = ProcessWorker(
 recording is active. It launches an `ffmpeg` subprocess on the first frame of each recording
 session (lazy initialization avoids blocking at startup).
 
-**GPU-accelerated by default**: `h264_nvenc` is attempted first, with automatic fallback to
-`libx264` if no NVIDIA encoder is available.
+**GPU-accelerated by default**: `h264_nvenc` is requested by default. `start_recording`
+probes the requested encoder once per process (`videoworkers.encoder_available`, ~30 ms test
+encode) and falls back to `libx264` if it cannot be opened — this catches both encoders missing
+from the ffmpeg build and NVENC without a working NVIDIA driver.
 
-Recording control is independent of the worker's `run()` loop:
+Recording control is independent of the worker's `run()` loop. Each `start_recording` call
+defines a session starting at that instant; `stop_recording` ends it. Frames are assigned to a
+session by their *capture* timestamp, so frames still queued from before `start_recording` are
+excluded and frames captured before `stop_recording` are still written. ffmpeg is opened and
+closed only on the record thread; a file is finalised shortly (`stop_grace`, 0.1 s) after
+`stop_recording`, and a new `start_recording` always starts a new file:
 ```python
 record_worker.start_recording('/path/to/video.mp4', fps=60, encoder='h264_nvenc')
 # ... experiment runs ...
@@ -314,17 +331,35 @@ record_worker.stop_recording()
 
 ## VideoThread — The Coordinator
 
-`VideoThread` is still a `QThread` subclass. Its `run()` method is now a thin coordinator:
+`VideoThread` is still a `QThread` subclass. It owns:
+- the capture worker;
+- the **main chain**, with the tracker inline (see
+  [Main Chain, Connections and Frame Log](#main-chain-connections-and-frame-log));
+- the recorder;
+- the **frame log**;
+- any additional `ProcessWorker`s.
 
-1. Starts the capture worker thread; blocks on `ready_event`.
-2. Starts all registered process worker threads and the record worker thread.
-3. Enters a drain loop:
-   - Polls each process worker's `SharedBuffer`.
-   - If a result is ready, unpacks `WorkerResult.data` and emits `frame_processed(timestamp, frame, points, contour)`.
-   - If no results are ready, blocks reactively on `_result_ready_event.wait(timeout=0.05)`, consuming 0% CPU while idle.
-4. On shutdown: joins the capture thread, then process threads, then the record thread (sequential ordering prevents the FFmpeg pipe from being closed while frames are still in flight).
+Its `run()`:
 
-**Public API (unchanged):**
+1. Starts the capture worker thread and blocks on `ready_event`.
+2. Starts the frame log, the main chain (its own thread), the additional process workers and
+   the record worker.
+3. **Display loop.** At `display_fps` (default 60 Hz) it emits the newest main-chain frame on
+   `frame_processed`, and the newest displayable result of each additional worker. Frames in
+   between are not emitted, so the Qt queue can never build up a backlog, and nothing in the
+   pipeline waits for the GUI. Every frame is still processed and logged.
+4. **Shutdown** stops capture first, then the chain and workers, then the recorder, then the
+   frame log. Queued frames are therefore still written.
+
+`frame_processed` runs at display rate, not camera rate. Do not detect events in its slot:
+short events can fall between two display frames. Events are produced inside the pipeline
+instead (branch 3: detectors and task logic).
+
+The tracking data (`timestamps`, `points`, `frame_ids`, `t_capture_ns`) are read from the
+frame log. `append_to_file` writes `/videoTracking` and the full log under
+`/videoTracking/frameLog`.
+
+**Public API** (unchanged, plus the last three rows):
 
 | Method / Property | Description |
 |---|---|
@@ -339,8 +374,11 @@ record_worker.stop_recording()
 | `get_mask()` | Returns current mask dict or `None` |
 | `set_mode(mode)` | `'grayscale'` or `'binary'` |
 | `start_recording(filepath, fps, encoder)` | Begin recording |
-| `stop_recording()` | Stop recording and flush FFmpeg |
-| `add_process_worker(worker)` | Register a custom `ProcessWorker` |
+| `stop_recording()` | End the current file; it is finalised on the record thread |
+| `add_process_worker(worker)` | Register a custom `ProcessWorker` (asynchronous, own thread) |
+| `add_module(module)` | Add an inline module to the main chain, after the tracker |
+| `chain`, `frame_log` | The `MainChain` and its `FrameLog` |
+| `drop_counts()` | Frames lost or skipped at each step |
 | `result_bus` | The shared `ResultBus` for wiring custom workers |
 | `cap` property | Returns the underlying `cv2.VideoCapture` (compat shim) |
 | `paused` property | Pause/resume file playback |
@@ -626,6 +664,297 @@ video_thread = VideoThread(camera_index=source, tracking=True)
 The rest of the pipeline (`CaptureWorker`, `ContourTracker`, `RecordWorker`, etc.) requires
 no modifications.
 
+**Hardware timestamps (optional).** `read()` is the only required read method. A source
+whose camera reports a hardware timestamp and/or frame counter also overrides
+`read_frame()` and sets the class attributes:
+
+```python
+from phonotaxis.videosource import VideoSource, FrameInfo
+from phonotaxis.timing import now_ns
+
+class MyCamera(VideoSource):
+    provides_hw_timestamps = True
+    provides_frame_ids = True
+
+    def read_frame(self) -> FrameInfo:
+        img, hw_ns, cam_id = self._grab()          # camera-specific
+        return FrameInfo(True, img, now_ns(), hw_timestamp_ns=hw_ns, camera_frame_id=cam_id)
+```
+
+`hw_timestamp_ns` must be in nanoseconds on the camera's clock. It is validated at run time
+(see below), so a camera that reports zeros falls back to host time instead of failing.
+
+---
+
+## Main Chain, Connections and Frame Log
+
+`phonotaxis/pipeline.py` implements the model from
+`implementation_plans/perception_task_separation_recommendation.md`. The pipeline is built from
+**modules**, which are only computations (`step(input) -> output`), joined by **connections**,
+which decide the thread and the timing alignment.
+
+| Connection | How | Thread | Alignment |
+|---|---|---|---|
+| Inline | `chain.add(module)` | Main chain | Same frame; adds its time to the chain |
+| Fork-join | `chain.add_parallel([...])` | — | Reserved; raises `NotImplementedError` until a measurement needs it |
+| Async, latest | `AsyncLatest(module, source_topic)` | Its own | Newest input only (skips counted); output read with `packet.read_latest(name)`, with its source frame and age logged |
+| Async, lossless | `AsyncLossless(module, source_topic)` | Its own | Every input, in order, processed in batches (`step_batch`); lag and backlog reported; queue overflow is an error |
+
+### Writing a module
+
+```python
+from phonotaxis.pipeline import Module
+
+class Speed(Module):
+    name = 'speed'
+    def step(self, packet):                       # inline: input is the FramePacket
+        x, y = packet.get('contour_tracker')['points'][0]
+        ...
+        return {'speed': v}
+    def log_fields(self, out):                    # scalars saved in the frame log
+        return {'v': out['speed']}
+
+video_thread.add_module(Speed())                  # runs on every processed frame
+```
+
+`packet.frame` holds `frame_id`, `image`, `t_capture_ns`, `t_capture_source` and the other
+clocks. `packet.get(name)` returns an earlier module's output.
+
+### The main chain (`MainChain`)
+
+- **Frames:** takes the newest captured frame and counts the skipped ones (`chain.skipped`).
+  In replay mode it processes every frame in order.
+- **Order and timing:** runs the inline modules in order and stamps each step's time.
+- **Budget:** checks a time budget of 70% of the frame interval at p99. If it is exceeded, it
+  warns and names the slow steps.
+- **Errors:** an exception is recorded on that frame and the frame's remaining steps are
+  skipped. The chain keeps running.
+- **Parameter changes** (`chain.update(name, **params)`, used by `VideoThread.set_threshold`
+  and the mask setters) are applied between frames, so a module never sees a half-applied
+  change.
+- **Output:** every `FramePacket` is published on `chain.output` (a `Topic`) for async
+  consumers, and kept in `chain.last_packet` for the display.
+- **Thread switching:** at start-up the chain sets the interpreter's switch interval to 0.5 ms
+  (`sys.setswitchinterval`).
+
+### Frame log (`FrameLog`)
+
+The log has one row per processed frame:
+- `frame_id` and the clocks;
+- `dur_us.<module>`: the time of each step;
+- `<module>.<field>`: the module's `log_fields`;
+- `merge.<source>.frame_id` / `.age_us`: the alignment of each latest-value merge;
+- `error` and `params_changed`.
+
+Rows are queued, and a writer thread stores them in chunked NumPy columns (about 8 bytes per
+column per frame). `frame_log.arrays()` returns the columns; `frame_log.save(h5group)` writes
+them.
+
+### Replay
+
+`ReplaySource(video)` reads the recorder's sidecar, so every frame keeps its original
+`frame_id` and `t_capture_ns` (`t_capture_source = SIDECAR`). `VideoThread(ReplaySource(video),
+replay=True, tracking=True)` processes every frame in order, as fast as possible.
+`devel/replay_session.py <video> [--log live.h5]` does this headless and writes the frame log.
+With `--log`, it reproduces the latest-value pairings recorded in a previous log
+(`merge_plan_from_log`), so two replays give identical results.
+
+---
+
+## Observations, Detectors, Task Logic and Events
+
+The main chain of every `VideoThread` is:
+
+```
+tracker -> kinematics -> [detectors / control mappers added with add_module]
+              │ Observation per frame
+              └─> observations topic ──async lossless──> task logic (add_task)
+events (detectors + tasks) -> EventSink -> VideoThread.event_emitted (queued to the GUI thread)
+                                         -> EventRouter / VideoInterface -> state machine
+```
+
+There are three layers, each with a data contract:
+- **Perception** (framework, task-agnostic) produces an `Observation`.
+- **Task logic** (paradigm) produces a `TaskOutput`.
+- **Outputs**: events and control values.
+
+### `Observation` and `Kinematics`
+
+`Kinematics` (`phonotaxis/kinematics.py`) turns the tracker output into one `Observation` per
+frame:
+- `frame_id`, `t_capture_ns`, `t_capture_source`;
+- `x`, `y`, `orientation`, `area`;
+- `velocity` (px/s), `heading`, `angular_velocity` (rad/s);
+- `dt` (s since the previous tracked sample);
+- `valid` (false when nothing was tracked).
+
+It replaces the copies of the kinematics in the `ptparadigms` processors.
+
+- **Time base** (`dt_mode`):
+  - `'timestamp'` (default) uses the frames' capture times, i.e. the measured frame interval.
+  - `'nominal'` uses `frame_id` gaps × 1/fps. It is only valid for a camera with a fixed
+    interval; FLIR cameras do not qualify.
+
+  Velocities are differences over the time since the last *tracked* sample, so skipped,
+  dropped or untracked frames don't distort them.
+- **Smoothing:** a moving average over `smoothing_window` tracked samples (default 10).
+- **Changing settings:** `video_thread.set_kinematics(smoothing_window=..., dt_mode=...,
+  reset=True)`. The settings are saved as attributes of `/videoTracking`.
+- **Numba:** the numeric core is compiled with `@njit(nogil=True)` when Numba is installed
+  (about 1 µs per frame) and runs as plain Python otherwise (about 8 µs).
+
+### Detectors and control (`phonotaxis/detectors.py`)
+
+Detectors are configured, not subclassed. Each one runs inline (`video_thread.add_module(det)`)
+or inside task logic (`det.process(obs)`). Edges are computed in capture time:
+- `{name}in` and `{name}out`;
+- `min_dwell_s`: the edge is emitted on the frame that completes the dwell, and `t_onset_ns`
+  marks where the level changed;
+- with no dwell, a visit that lasts one frame still gives `in` and `out`.
+
+| Class | What it does |
+|---|---|
+| `ZoneDetector(zones, min_dwell_s)` | Circular and rectangular zones (the geometry from `VideoInterface`); frames where nothing is tracked count as outside |
+| `ThresholdDetector(name, ranges, hysteresis, min_dwell_s)` | Every listed `Observation` variable inside its `(low, high)` range, with hysteresis; `.active` is the level |
+| `ControlMapper(param, variable, mapping, ...)` | One variable (or `target_distance` / `target_bearing` once a target is set) mapped linearly or through a table; writes `{param: value}` to a `LatestValue` with the frame's id and capture time |
+
+### Task logic (`phonotaxis/task.py`)
+
+```python
+from phonotaxis.task import TaskLogic
+from phonotaxis.pipeline import Event, TaskOutput
+
+class MyTask(TaskLogic):
+    name = 'mytask'
+    def declare_events(self):            # for the StateMatrix inputs
+        return ['Goalin', 'Goalout']
+    def on_reset(self, trial=None):      # a command: task.command('reset', trial=3)
+        self.points = 0.0
+    def step(self, obs):                 # obs.t_capture_s only, never the wall clock
+        ...
+        return TaskOutput(obs.frame_id, obs.t_capture_ns, events, vars={'points': self.points})
+
+video_thread.add_task(MyTask())          # async lossless: every observation, in order
+router = EventRouter(video_thread, inputs=['Goal'])
+router.connect_state_machine(controller.state_machine)
+```
+
+- **Edge detection and latches** (fire once, dwell) belong in the task, not the GUI.
+- **Events are emitted without checking the state machine's current state.** The state matrix
+  decides which events matter in which state.
+- **Commands** (`task.command(name, **kw)`):
+  - thread-safe;
+  - applied before the next observation;
+  - recorded with the `frame_id` from which they took effect.
+- **Batching:** the outputs do not depend on how observations are batched (tested).
+- **Display:** `video_thread.task_updated(name, TaskOutput)` is emitted at the display rate for
+  plots. `video_thread.task_output(name)` returns the newest output with its frame and age.
+- **Saved data:** `append_to_file` writes:
+  - `/videoTracking/events`: every event, with `frame_id`, `t_capture_ns`, `t_onset_ns`,
+    `source` and `t_emit_ns`;
+  - `/videoTracking/tasks/<name>`: one row per observation (`frame_id`, `t_capture_ns`, the
+    task's `vars`), plus `commands/`.
+
+### Events to the state machine
+
+The `EventSink` records every event and passes it on. In this version
+`VideoThread.event_emitted` carries each event to the GUI thread as a queued Qt signal, one
+per event (events are rare). There it is forwarded to the state machine:
+- `EventRouter(video_thread, inputs, event_offset)` numbers `{input}in` and `{input}out` with
+  the `StateMatrix` convention. It forwards only while the state machine is active.
+- `VideoInterface` is an `EventRouter` whose zones are evaluated by a `ZoneDetector` in the
+  main chain. Zones are checked on every processed frame instead of at the display rate.
+  - The API is unchanged: `add_zone`, `get_events`, `connect_state_machine`, `zones`.
+  - When the state machine starts, the zones are re-armed, so an animal already inside gives
+    an `in`, as before.
+  - Without a video thread, `on_frame_processed(t, frame, points)` evaluates the zones on the
+    given points, as before.
+
+Branch 4 replaces the Qt hop with `post_event` to a state machine on its own thread.
+
+### Recorders: `select` and `transform`
+
+`RecordWorker(select=..., transform=...)` and `video_thread.add_recorder(name, select,
+transform)`:
+- **`EveryNth(k)`** keeps frames with `frame_id % k == 0`, for example a 30 fps copy of a
+  210 fps camera. Selection is by `frame_id`, so drops don't shift the grid, and drops are
+  counted among the selected frames only.
+- **`CropTransform(size, video_thread.tracker_center, update_every=1)`** crops the raw image
+  around the last tracked centroid.
+  - The crop is clamped inside the image, and zero-padded if needed, so every frame has the
+    same size.
+  - The sidecar gets `crop_x`, `crop_y`, `crop_w`, `crop_h` and `crop_center_frame_id`.
+
+```python
+video_thread.record_worker.select = EveryNth(7)                       # full frame, 30 fps
+crop = video_thread.add_recorder('crop', transform=CropTransform(480, video_thread.tracker_center,
+                                                                 update_every=7))
+video_thread.start_recording(full_path, fps=30)
+crop.start_recording(crop_path, fps=210)
+```
+
+---
+
+## Frame IDs, Capture Time and Drops
+
+### Frame identity
+
+The capture worker numbers frames `0, 1, 2, ...` (`WorkerResult.frame_id`). Results derived
+from a frame (`ProcessWorker` outputs) carry the same `frame_id` and share its `meta` dict,
+so results from different workers can be matched to the same frame. `WorkerResult.timestamp`
+is unchanged: the wall-clock (`time.time()`) arrival time, as saved in existing data files.
+
+### Capture time and its source
+
+`meta['t_capture_ns']` is the best estimate of when the frame was captured, on the
+`timing.now_ns()` clock (`time.perf_counter_ns`, monotonic). `meta['t_capture_source']` says
+where it came from (`timing.CaptureClock`, saved as an integer):
+
+| Code | Name | When | How |
+|---|---|---|---|
+| 0 | `CAMERA` | The source provides a valid hardware timestamp | `hw + offset`; `ClockMapper` estimates the offset as the minimum of `arrival − hw` over 2 s, which follows clock drift |
+| 1 | `HOST` | No hardware timestamp (OpenCV cameras), or an invalid one | `t_arrival_ns − config.CAMERA_LATENCY_OFFSET_MS` (default 0) |
+| 2 | `FILE` | Video file (`FileCaptureWorker`) | `t0 + frame_id / file_fps`, deterministic |
+| 3 | `SIDECAR` | Replay of a recording with a sidecar (later) | The original value |
+
+Hardware timestamps are **validated frame by frame**: a missing, zero or non-increasing value,
+or a jump of more than 1 s beyond the host interval, makes that frame `HOST`. The first
+rejection prints one warning and every rejection is counted
+(`capture_worker.clock.invalid_hw_count`). This usually means the camera's timestamp or chunk
+data is not enabled.
+
+The remaining fixed bias (exposure → timestamp, minimum transfer time) is calibrated per rig
+with `devel/devel_e2e_latency.py`. Check a camera's timestamps with
+`devel/devel_timestamp_quality.py --source aravis:0` (or `pyspin:0`, `cv2:0`).
+
+**Measured on the rig camera** (FLIR Blackfly S USB3 via `AravisVideoSource`, 210 fps, 5 s,
+2026-12-05): all frames `CAMERA`, no chunk data needed, no drops. Frame interval from hardware
+timestamps 4.765 ms (SD < 0.001 ms, range 4.761–4.769 ms); from host arrival times the same
+mean but SD 0.063 ms (range 4.53–5.09 ms); from `t_capture` SD 0.004 ms (small steps when the
+`ClockMapper` offset updates). Transfer delay above the minimum: mean 0.15 ms, max 0.40 ms.
+
+The other `meta` fields are `t_arrival_ns`, `hw_timestamp_ns`, `camera_frame_id` and
+`source_index` (frame index in a file); unavailable values are `None`.
+
+### Saved data
+
+- `/videoTracking` gains `frame_id`, `t_capture_ns` and `t_capture_source` next to
+  `timestamps`, `centroid_x` and `centroid_y`.
+- `RecordWorker` writes a sidecar `<video>.frames.csv` with one row per written frame:
+  `frame_id, camera_frame_id, t_capture_ns, t_capture_source, t_arrival_ns, hw_timestamp_ns,
+  wall_time`.
+
+### Drop counters
+
+`VideoThread.drop_counts()` returns the frames lost at each point:
+
+| Key | Meaning |
+|---|---|
+| `camera` | Gaps in the camera's frame counter (frames never delivered); `None` if the camera has no counter |
+| `bus` | Items overwritten in each `ResultRingBuffer` subscription (`ResultRingBuffer.dropped`) |
+| `skipped` | Inputs skipped by `latest_only` workers (`ProcessWorker.skipped_count`) |
+| `recorder` | Frames lost before being written to video; also visible as `frame_id` gaps in the sidecar, and warned about when the file closes |
+
 ---
 
 ## Performance Notes & Tuning
@@ -659,12 +988,12 @@ session and leave it.
 ### FFmpeg encoder selection
 
 `RecordWorker.initialize_writer` accepts an `encoder` string:
-- `'h264_nvenc'` — NVIDIA GPU, fastest (default, auto-fallback to `libx264`).
+- `'h264_nvenc'` — NVIDIA GPU, fastest (default; falls back to `libx264` if the probe fails).
 - `'h264_vaapi'` — Intel/AMD GPU.
 - `'libx264'` — software CPU encoder, most compatible.
 
-Pass `encoder='libx264'` explicitly if you know no GPU is available to avoid the
-initial failed subprocess launch.
+The fallback is printed once (`[RecordWorker] Encoder 'h264_nvenc' is not usable on this
+machine; falling back to 'libx264'.`) — if you see it on the rig, check the NVIDIA driver.
 
 ### GIL and OpenCV
 
@@ -702,6 +1031,57 @@ python devel/benchmark_videothread.py \
 - Pipeline drop rate (%)
 - Locomotion worker drop rate (if paradigm enabled)
 - Mean, p95, p99 capture-to-display latency
+- Main chain: frames processed and skipped, budget, mean time of each step
+- Per-hop latency from the probes (`timing.probes`): frame arrival → main chain start → main
+  chain end → display emit → `frame_processed` slot (disable with `--no-probes`). Since branch
+  2, emit and slot happen at display rate (60 Hz), so `arrival→main.end` is the pipeline
+  latency that matters for events
+- `VideoThread.drop_counts()`
+- `--output-data` writes the frame log as CSV
+
+`--gui-load MS` blocks the GUI thread for `MS` ms at random intervals (mean 200 ms), to show
+how a busy GUI affects the tail.
+
+### Latency probes
+
+`phonotaxis.timing.probes` is a bounded, process-wide record of `(probe, frame_id, now_ns)`
+stamps. It is disabled by default (each probe is then one attribute check). Built-in probes:
+`arrival`, `<worker>.start` / `<worker>.end`, `emit`, `slot` (`VideoInterface`),
+`statemachine.input`, `sound.play`, `sound.play_returned`. The last three are attributed to
+the frame whose zone event caused them.
+
+```python
+from phonotaxis.timing import probes, summarize_ms
+probes.enable()
+# ... run ...
+for hop, ms in probes.hops(['arrival', 'contour_tracker.end', 'slot', 'sound.play']).items():
+    print(hop, summarize_ms(ms))
+```
+
+---
+
+## Latency Budget
+
+End-to-end latency from a visible change to sound output splits into four terms. The
+software terms come from the probes (`devel/benchmark_videothread.py`, synthetic 1440×1080
+video at 210 fps, measured 2026-12-05 on the development PC, not the rig). The camera and
+sound terms need the rig: `devel/devel_e2e_latency.py` (LED → tone, oscilloscope) and
+`devel/devel_timestamp_quality.py`.
+
+| Term | From → to | Mean | p99 | How measured |
+|---|---|---|---|---|
+| Camera | photons → frame arrival | *rig* | *rig* | LED test (`led_cmd_to_t_capture_ms` with a `HOST` camera) |
+| Pipeline | arrival → contour result | 1.31 ms | 2.56 ms | probes: `arrival→contour_tracker.end` |
+| GUI / state machine | contour result → `frame_processed` slot | 0.25 ms | 1.03 ms | probes: `contour_tracker.end→slot` |
+| (sum of the two) | arrival → slot | 1.56 ms | 3.52 ms | probes |
+| — with a busy GUI (`--gui-load 20`) | arrival → slot | 1.81 ms | 11.21 ms (max 30.6) | probes |
+| Sound | `play()` → sound card output | *rig* | *rig* | LED test minus the software terms; `devel_latency_test.py` |
+
+With a busy GUI the tail grows in **every** hop, including the tracker's own processing time
+(p99 2.1 → 2.8 ms, max 4.9 → 21 ms), and the frames processed in a 5 s run fell from 1099 to 948: the GUI
+thread's Python code holds the GIL, which stalls the pipeline threads too. The slot →
+`process_input` → `play()` hops run synchronously on the GUI thread and are measured by the LED
+test.
 
 ---
 
@@ -711,8 +1091,12 @@ python devel/benchmark_videothread.py \
 |---|---|
 | `phonotaxis.videosource` | `VideoSource`, `CV2VideoSource` |
 | `phonotaxis.resultbus` | `WorkerResult`, `ResultBus`, `ResultRingBuffer`, `SharedBuffer` |
-| `phonotaxis.videoworkers` | `CaptureWorker`, `FileCaptureWorker`, `ContourTracker`, `ProcessWorker`, `RecordWorker` |
-| `phonotaxis.videomodule` | `VideoThread`, `VideoInterface`, `VideoThreadBlackDetect` |
+| `phonotaxis.videoworkers` | `CaptureWorker`, `FileCaptureWorker`, `ContourTracker`, `ProcessWorker`, `RecordWorker`, `EveryNth`, `CropTransform` |
+| `phonotaxis.videomodule` | `VideoThread`, `EventRouter`, `VideoInterface`, `VideoThreadBlackDetect` |
+| `phonotaxis.pipeline` | `Module`, `MainChain`, `AsyncLatest`, `AsyncLossless`, `FrameLog`, `Observation`, `Event`, `TaskOutput`, `EventSink` |
+| `phonotaxis.kinematics` | `Kinematics`, `KinematicsState`, `kinematics_core` |
+| `phonotaxis.detectors` | `ZoneDetector`, `ThresholdDetector`, `EdgeDetector`, `ControlMapper` |
+| `phonotaxis.task` | `TaskLogic`, `run_task` |
 
 For the full state-machine and paradigm-file structure, see:
 - [`docs/state_matrix_guide.md`](state_matrix_guide.md) — event/transition model
