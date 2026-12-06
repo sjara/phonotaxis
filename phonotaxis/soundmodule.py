@@ -10,6 +10,8 @@ import random
 import numpy as np
 import scipy.io.wavfile
 
+from .timing import probes
+
 # Temporary parameters
 SOUND_DURATION = 0.5  # seconds
 SOUND_FREQUENCY = 440  # Hz (A4 note)
@@ -104,7 +106,9 @@ class SoundPlayer():
         if sound_id > 0:
             if sound_id in self.sounds:
                 sound = self.sounds[sound_id]
+                probes.stamp('sound.play')
                 sd.play(sound.wave, sound.srate, device=self.device)
+                probes.stamp('sound.play_returned')
             else:
                 print(f"Warning: Sound ID {sound_id} not found")
         else:
@@ -365,6 +369,7 @@ class AlsaPlayer():
                 print(f"Warning: Sound ID {sound_id} not found")
                 return
             sound = self.sounds[sound_id]
+            probes.stamp('sound.play')
             # Convert float64 [-1, 1] waveform to signed 32-bit PCM.
             wave_int32 = (sound.wave * 2147483647).astype(np.int32)
             # ALSA expects interleaved bytes.
@@ -377,6 +382,7 @@ class AlsaPlayer():
                     daemon=True,
                 )
                 self._playback_thread.start()
+            probes.stamp('sound.play_returned')
         else:
             print(f"Warning: Unrecognized control signal {sound_id} (reserved for future use)")
 

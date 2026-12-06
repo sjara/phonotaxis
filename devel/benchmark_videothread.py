@@ -76,9 +76,15 @@ def main():
     parser.add_argument("--video", type=str, default=None, help="Path to an existing video file to use for benchmark")
     parser.add_argument("--output-data", type=str, default="tests/benchmark_data.csv", help="Path to write the ProcessWorker data output CSV")
     parser.add_argument("--output-timing", type=str, default="tests/benchmark_timing.csv", help="Path to write the worker timing log CSV")
+    parser.add_argument("--gui-load", type=float, default=0.0, metavar="MS",
+                        help="Block the GUI thread for MS ms at random intervals (mean 200 ms) to show its effect on the tail")
+    parser.add_argument("--no-probes", action="store_true", help="Disable the per-hop latency probes")
     args = parser.parse_args()
 
     from phonotaxis.videomodule import VideoThread
+    from phonotaxis.timing import probes, summarize_ms
+    if not args.no_probes:
+        probes.enable()
 
     # Generate or load video file
     # We generate enough frames to satisfy the target FPS * duration (plus a buffer)
@@ -191,6 +197,7 @@ def main():
         timestamps_received = []
         
         def on_frame_processed(timestamp, frame, points, contour):
+            probes.stamp('slot', probes.frame_for_timestamp(timestamp))
             now = time.time()
             latency = (now - timestamp) * 1000.0  # in ms
             latencies.append(latency)
@@ -264,6 +271,19 @@ def main():
         stdin_thread.start()
         
         QTimer.singleShot(int(args.duration * 1000), stop_benchmark)
+
+        # Optional GUI-thread load: block the event loop for args.gui_load ms at
+        # random (exponential, mean 200 ms) intervals.
+        gui_load_rng = np.random.default_rng(0)
+        def gui_block():
+            if stop_called:
+                return
+            t_end = time.perf_counter() + args.gui_load / 1000.0
+            while time.perf_counter() < t_end:
+                pass
+            QTimer.singleShot(int(gui_load_rng.exponential(200.0)), gui_block)
+        if args.gui_load > 0:
+            QTimer.singleShot(int(gui_load_rng.exponential(200.0)), gui_block)
         
         # Start VideoThread
         if args.paradigm:
@@ -422,7 +442,28 @@ def main():
             print_ascii_histogram(latencies, bins=10)
         else:
             print("\nNo frames were successfully processed.")
-            
+
+        if probes.enabled:
+            first = vt.process_workers[0].name if vt.process_workers else None
+            chain = ['arrival'] + ([f'{first}.start', f'{first}.end'] if first else []) + ['emit', 'slot']
+            print("-" * 50)
+            print("PER-HOP LATENCY (ms; probes, perf_counter clock):")
+            print(f"  {'hop':46s} {'n':>6s} {'mean':>7s} {'p50':>7s} {'p95':>7s} {'p99':>7s} {'max':>7s}")
+            hops = probes.hops(chain)
+            if first:
+                for a, b in (('arrival', f'{first}.end'), (f'{first}.end', 'slot')):
+                    hops[f'{a}->{b}'] = probes.hops([a, b])[f'{a}->{b}']
+            hops[f'{chain[0]}->{chain[-1]} (total)'] = probes.hops([chain[0], chain[-1]])[f'{chain[0]}->{chain[-1]}']
+            for name, v in hops.items():
+                st = summarize_ms(v)
+                print(f"  {name:46s} {int(st['n']) if st['n'] == st['n'] else 0:6d} "
+                      f"{st['mean']:7.2f} {st['p50']:7.2f} {st['p95']:7.2f} {st['p99']:7.2f} {st['max']:7.2f}")
+            if probes.overflowed:
+                print("  (probe ring overflowed: only the most recent stamps are included)")
+            print("DROPS:", vt.drop_counts())
+            if args.gui_load > 0:
+                print(f"GUI load: {args.gui_load} ms blocks at ~5 Hz")
+
         print("="*50)
         
         # Assessment

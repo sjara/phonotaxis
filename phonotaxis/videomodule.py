@@ -14,6 +14,7 @@ import threading
 from .videoworkers import CaptureWorker, ProcessWorker, RecordWorker, ContourTracker, FileCaptureWorker
 from .resultbus import ResultBus, WorkerResult, SharedBuffer
 from .videosource import VideoSource, CV2VideoSource
+from .timing import probes
 
 # --- Configuration ---
 #FOURCC_CODEC = cv2.VideoWriter_fourcc(*'XVID')  # Codec for AVI files. 'MP4V' for .mp4
@@ -63,6 +64,9 @@ class VideoThread(QThread):
 
         # Store tracking
         self.timestamps = []
+        self.frame_ids = []          # pipeline frame_id of each stored sample
+        self.t_capture_ns = []       # capture time (now_ns clock) of each stored sample
+        self.t_capture_source = []   # timing.CaptureClock code of each stored sample
         self.points = []  # List where each element is a list of (x,y) coordinates for one point across time
 
         self.debug = debug
@@ -259,12 +263,16 @@ class VideoThread(QThread):
             self._process_threads.append(t)
             t.start()
 
-    def store_tracking_data(self, timestamp, points):
+    def store_tracking_data(self, timestamp, points, frame_id=None, meta=None):
         """
         Appends timestamp and points to the tracking lists whenever tracking is enabled.
         """
         if self.tracking:
             self.timestamps.append(timestamp)
+            meta = meta or {}
+            self.frame_ids.append(-1 if frame_id is None else frame_id)
+            self.t_capture_ns.append(meta.get('t_capture_ns', -1))
+            self.t_capture_source.append(meta.get('t_capture_source', -1))
             
             # Ensure we have enough point lists for all detected points
             while len(self.points) < len(points):
@@ -352,7 +360,9 @@ class VideoThread(QThread):
                     if processed_frame is not None and isinstance(points, (tuple, list)):
                         timestamp = result.timestamp
                         contour = data.get('contour')
-                        self.store_tracking_data(timestamp, points)
+                        self.store_tracking_data(timestamp, points, result.frame_id, result.meta)
+                        probes.register_timestamp(timestamp, result.frame_id)
+                        probes.stamp('emit', result.frame_id)
                         self.frame_processed.emit(timestamp, processed_frame, points, contour)
                     got_result = True
             
@@ -420,6 +430,12 @@ class VideoThread(QThread):
             
             # Save timestamps
             tracking_group.create_dataset('timestamps', data=np.array(self.timestamps))
+            # Frame identity and capture clock (see phonotaxis/timing.py).
+            # t_capture_ns is on the perf_counter clock; t_capture_source is a
+            # CaptureClock code (0 camera, 1 host, 2 file, 3 sidecar; -1 unknown).
+            tracking_group.create_dataset('frame_id', data=np.array(self.frame_ids, dtype=np.int64))
+            tracking_group.create_dataset('t_capture_ns', data=np.array(self.t_capture_ns, dtype=np.int64))
+            tracking_group.create_dataset('t_capture_source', data=np.array(self.t_capture_source, dtype=np.int8))
             
             # Save centroid coordinates
             # self.points is a list of lists, where each element is a list of (x,y) tuples for one point
@@ -441,6 +457,25 @@ class VideoThread(QThread):
         except Exception as e:
             raise RuntimeError(f'Error saving video tracking data to file: {str(e)}')
         
+    def drop_counts(self) -> dict:
+        """
+        Frames lost at each point of the pipeline so far.
+
+        Returns a dict with:
+          'camera': frames the camera produced but never delivered (gaps in the
+                    camera's frame counter), or None if the camera has no counter;
+          'bus': overwritten items per subscription, by publisher name;
+          'skipped': inputs skipped by latest_only workers, by worker name;
+          'recorder': frames lost before being written to video.
+        """
+        cam = getattr(self.capture_worker, 'camera_drops', None)
+        return {
+            'camera': cam.dropped if cam is not None and cam.known else None,
+            'bus': self.result_bus.drop_counts(),
+            'skipped': {w.name: getattr(w, 'skipped_count', 0) for w in self.process_workers},
+            'recorder': self.record_worker.dropped_count,
+        }
+
     def stop(self):
         """Stops the video capture thread gracefully."""
         self._run_flag = False
@@ -668,7 +703,11 @@ class VideoInterface(QObject):
         """
         if not self.state_machine or not self.state_machine.is_active:
             return
-        
+        if probes.enabled:
+            frame_id = probes.frame_for_timestamp(timestamp)
+            probes.set_context(frame_id)
+            probes.stamp('slot', frame_id)
+
         # Only process if we have valid tracking data
         if not points or len(points) == 0:
             return

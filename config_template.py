@@ -4,6 +4,11 @@ Configuration file for phonotaxis application in a specific rig.
 
 CAMERA_INDEX = 0
 
+# Fixed delay from exposure to frame arrival, subtracted from the host arrival
+# time for cameras without hardware timestamps (t_capture_source = HOST).
+# Calibrate per camera with devel/devel_e2e_latency.py.
+CAMERA_LATENCY_OFFSET_MS = 0.0
+
 #HARDWARE_INTERFACE = 'arduino'  # Options: 'arduino', 'emulator'
 HARDWARE_INTERFACE = 'emulator'  # Options: 'arduino', 'emulator'
 

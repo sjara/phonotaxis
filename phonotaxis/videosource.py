@@ -1,10 +1,45 @@
 import cv2
 import numpy as np
+from dataclasses import dataclass
 from typing import Optional, Tuple, Union
 
+from .timing import now_ns
+
+
+@dataclass
+class FrameInfo:
+    """
+    One frame read from a ``VideoSource``, with whatever metadata it provides.
+
+    Attributes:
+        ok: True if a frame was read.
+        image: The frame (None if not ok).
+        t_arrival_ns: Host ``now_ns()`` when the read returned. Always present.
+        hw_timestamp_ns: Camera-clock timestamp in ns, if the camera provides one.
+        camera_frame_id: The camera's own frame counter, if provided.
+        source_index: Frame index within a video file, if reading a file.
+    """
+    ok: bool
+    image: Optional[np.ndarray]
+    t_arrival_ns: int
+    hw_timestamp_ns: Optional[int] = None
+    camera_frame_id: Optional[int] = None
+    source_index: Optional[int] = None
+
+
 class VideoSource:
-    """Abstract interface for video sources (OpenCV, PySpin, Aravis, etc.)."""
-    
+    """Abstract interface for video sources (OpenCV, PySpin, Aravis, etc.).
+
+    Subclasses must implement ``read()``.  Sources that can report hardware
+    metadata override ``read_frame()`` and set the class attributes
+    ``provides_hw_timestamps`` / ``provides_frame_ids`` to True.
+    """
+
+    #: True if ``read_frame`` fills ``hw_timestamp_ns`` (validated at run time).
+    provides_hw_timestamps: bool = False
+    #: True if ``read_frame`` fills ``camera_frame_id``.
+    provides_frame_ids: bool = False
+
     def __init__(self):
         self._target_fps: Optional[float] = None
         self._target_exposure: Optional[float] = None
@@ -17,6 +52,15 @@ class VideoSource:
     def read(self) -> Tuple[bool, Optional[np.ndarray]]:
         """Read a frame from the source. Returns (success, frame)."""
         raise NotImplementedError
+
+    def read_frame(self) -> FrameInfo:
+        """Read a frame with its metadata.
+
+        The default wraps ``read()`` and stamps only the host arrival time, so
+        every existing source works unchanged.
+        """
+        ok, image = self.read()
+        return FrameInfo(ok, image, now_ns())
 
     def release(self) -> None:
         """Release the video source resources."""
@@ -89,6 +133,18 @@ class CV2VideoSource(VideoSource):
         if self.cap is None:
             return False, None
         return self.cap.read()
+
+    def read_frame(self) -> FrameInfo:
+        """Read a frame; for video files also report its index in the file.
+
+        No hardware timestamp is reported: ``CAP_PROP_POS_MSEC`` on live
+        cameras depends on the backend and is not reliable.
+        """
+        index = None
+        if self.cap is not None and isinstance(self.target, str):
+            index = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))
+        ok, image = self.read()
+        return FrameInfo(ok, image, now_ns(), source_index=index if ok else None)
 
     def release(self) -> None:
         if self.cap is not None:

@@ -33,9 +33,11 @@ paradigms.
    - [Stateful strategy example](#stateful-strategy-example)
 8. [Registering a Worker at Runtime](#registering-a-worker-at-runtime)
 9. [VideoSource — Swapping the Camera Backend](#videosource--swapping-the-camera-backend)
-10. [Performance Notes & Tuning](#performance-notes--tuning)
-11. [Benchmark Tool](#benchmark-tool)
-12. [Module Reference](#module-reference)
+10. [Frame IDs, Capture Time and Drops](#frame-ids-capture-time-and-drops)
+11. [Performance Notes & Tuning](#performance-notes--tuning)
+12. [Benchmark Tool](#benchmark-tool)
+13. [Latency Budget](#latency-budget)
+14. [Module Reference](#module-reference)
 
 ---
 
@@ -227,6 +229,9 @@ under the topic name `'capture'` (configurable via the `name` parameter).
 
 Both workers set a `ready_event` (`threading.Event`) once the source is successfully opened.
 `VideoThread.run()` blocks on this event (5 s timeout) before starting downstream workers.
+
+Every frame they publish carries a `frame_id` and clock metadata; see
+[Frame IDs, Capture Time and Drops](#frame-ids-capture-time-and-drops).
 
 ### ContourTracker
 
@@ -637,6 +642,82 @@ video_thread = VideoThread(camera_index=source, tracking=True)
 The rest of the pipeline (`CaptureWorker`, `ContourTracker`, `RecordWorker`, etc.) requires
 no modifications.
 
+**Hardware timestamps (optional).** `read()` is the only required read method. A source
+whose camera reports a hardware timestamp and/or frame counter also overrides
+`read_frame()` and sets the class attributes:
+
+```python
+from phonotaxis.videosource import VideoSource, FrameInfo
+from phonotaxis.timing import now_ns
+
+class MyCamera(VideoSource):
+    provides_hw_timestamps = True
+    provides_frame_ids = True
+
+    def read_frame(self) -> FrameInfo:
+        img, hw_ns, cam_id = self._grab()          # camera-specific
+        return FrameInfo(True, img, now_ns(), hw_timestamp_ns=hw_ns, camera_frame_id=cam_id)
+```
+
+`hw_timestamp_ns` must be in nanoseconds on the camera's clock. It is validated at run time
+(see below), so a camera that reports zeros falls back to host time instead of failing.
+
+---
+
+## Frame IDs, Capture Time and Drops
+
+### Frame identity
+
+The capture worker numbers frames `0, 1, 2, ...` (`WorkerResult.frame_id`). Results derived
+from a frame (`ProcessWorker` outputs) carry the same `frame_id` and share its `meta` dict,
+so results from different workers can be matched to the same frame. `WorkerResult.timestamp`
+is unchanged: the wall-clock (`time.time()`) arrival time, as saved in existing data files.
+
+### Capture time and its source
+
+`meta['t_capture_ns']` is the best estimate of when the frame was captured, on the
+`timing.now_ns()` clock (`time.perf_counter_ns`, monotonic). `meta['t_capture_source']` says
+where it came from (`timing.CaptureClock`, saved as an integer):
+
+| Code | Name | When | How |
+|---|---|---|---|
+| 0 | `CAMERA` | The source provides a valid hardware timestamp | `hw + offset`; `ClockMapper` estimates the offset as the minimum of `arrival − hw` over 2 s, which follows clock drift |
+| 1 | `HOST` | No hardware timestamp (OpenCV cameras), or an invalid one | `t_arrival_ns − config.CAMERA_LATENCY_OFFSET_MS` (default 0) |
+| 2 | `FILE` | Video file (`FileCaptureWorker`) | `t0 + frame_id / file_fps`, deterministic |
+| 3 | `SIDECAR` | Replay of a recording with a sidecar (later) | The original value |
+
+Hardware timestamps are **validated frame by frame**: a missing, zero or non-increasing value,
+or a jump of more than 1 s beyond the host interval, makes that frame `HOST`. The first
+rejection prints one warning and every rejection is counted
+(`capture_worker.clock.invalid_hw_count`). This usually means the camera's timestamp or chunk
+data is not enabled.
+
+The remaining fixed bias (exposure → timestamp, minimum transfer time) is calibrated per rig
+with `devel/devel_e2e_latency.py`. Check a camera's timestamps with
+`devel/devel_timestamp_quality.py --source aravis:0` (or `pyspin:0`, `cv2:0`).
+
+The other `meta` fields are `t_arrival_ns`, `hw_timestamp_ns`, `camera_frame_id` and
+`source_index` (frame index in a file); unavailable values are `None`.
+
+### Saved data
+
+- `/videoTracking` gains `frame_id`, `t_capture_ns` and `t_capture_source` next to
+  `timestamps`, `centroid_x` and `centroid_y`.
+- `RecordWorker` writes a sidecar `<video>.frames.csv` with one row per written frame:
+  `frame_id, camera_frame_id, t_capture_ns, t_capture_source, t_arrival_ns, hw_timestamp_ns,
+  wall_time`.
+
+### Drop counters
+
+`VideoThread.drop_counts()` returns the frames lost at each point:
+
+| Key | Meaning |
+|---|---|
+| `camera` | Gaps in the camera's frame counter (frames never delivered); `None` if the camera has no counter |
+| `bus` | Items overwritten in each `ResultRingBuffer` subscription (`ResultRingBuffer.dropped`) |
+| `skipped` | Inputs skipped by `latest_only` workers (`ProcessWorker.skipped_count`) |
+| `recorder` | Frames lost before being written to video; also visible as `frame_id` gaps in the sidecar, and warned about when the file closes |
+
 ---
 
 ## Performance Notes & Tuning
@@ -713,6 +794,53 @@ python devel/benchmark_videothread.py \
 - Pipeline drop rate (%)
 - Locomotion worker drop rate (if paradigm enabled)
 - Mean, p95, p99 capture-to-display latency
+- Per-hop latency from the probes (`timing.probes`): frame arrival → worker start → worker
+  end → `VideoThread` emit → `frame_processed` slot (disable with `--no-probes`)
+- `VideoThread.drop_counts()`
+
+`--gui-load MS` blocks the GUI thread for `MS` ms at random intervals (mean 200 ms), to show
+how a busy GUI affects the tail.
+
+### Latency probes
+
+`phonotaxis.timing.probes` is a bounded, process-wide record of `(probe, frame_id, now_ns)`
+stamps. It is disabled by default (each probe is then one attribute check). Built-in probes:
+`arrival`, `<worker>.start` / `<worker>.end`, `emit`, `slot` (`VideoInterface`),
+`statemachine.input`, `sound.play`, `sound.play_returned`. The last three are attributed to
+the frame whose zone event caused them.
+
+```python
+from phonotaxis.timing import probes, summarize_ms
+probes.enable()
+# ... run ...
+for hop, ms in probes.hops(['arrival', 'contour_tracker.end', 'slot', 'sound.play']).items():
+    print(hop, summarize_ms(ms))
+```
+
+---
+
+## Latency Budget
+
+End-to-end latency from a visible change to sound output splits into four terms. The
+software terms come from the probes (`devel/benchmark_videothread.py`, synthetic 1440×1080
+video at 210 fps, measured 2026-12-05 on the development PC, not the rig). The camera and
+sound terms need the rig: `devel/devel_e2e_latency.py` (LED → tone, oscilloscope) and
+`devel/devel_timestamp_quality.py`.
+
+| Term | From → to | Mean | p99 | How measured |
+|---|---|---|---|---|
+| Camera | photons → frame arrival | *rig* | *rig* | LED test (`led_cmd_to_t_capture_ms` with a `HOST` camera) |
+| Pipeline | arrival → contour result | 1.31 ms | 2.56 ms | probes: `arrival→contour_tracker.end` |
+| GUI / state machine | contour result → `frame_processed` slot | 0.25 ms | 1.03 ms | probes: `contour_tracker.end→slot` |
+| (sum of the two) | arrival → slot | 1.56 ms | 3.52 ms | probes |
+| — with a busy GUI (`--gui-load 20`) | arrival → slot | 1.81 ms | 11.21 ms (max 30.6) | probes |
+| Sound | `play()` → sound card output | *rig* | *rig* | LED test minus the software terms; `devel_latency_test.py` |
+
+With a busy GUI the tail grows in **every** hop, including the tracker's own processing time
+(p99 2.1 → 2.8 ms, max 4.9 → 21 ms), and the frames processed in a 5 s run fell from 1099 to 948: the GUI
+thread's Python code holds the GIL, which stalls the pipeline threads too. The slot →
+`process_input` → `play()` hops run synchronously on the GUI thread and are measured by the LED
+test.
 
 ---
 
