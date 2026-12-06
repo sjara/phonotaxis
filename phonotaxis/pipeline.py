@@ -152,6 +152,7 @@ class Observation:
     angular_velocity: float = 0.0
     dt: float = math.nan          # s since the previous tracked sample (NaN: none)
     valid: bool = False
+    wall_time: float = math.nan   # time.time() when the frame was captured (for joining with older data)
 
     @property
     def t_capture_s(self) -> float:

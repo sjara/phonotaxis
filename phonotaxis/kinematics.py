@@ -234,7 +234,7 @@ class Kinematics(Module):
 
     def observe(self, frame_id: int, t_capture_ns: int, x: float, y: float,
                 orientation: float = 0.0, area: float = 0.0, t_capture_source: int = -1,
-                chain_fps: Optional[float] = None) -> Observation:
+                chain_fps: Optional[float] = None, wall_time: float = math.nan) -> Observation:
         """Compute one ``Observation`` from a centroid (x, y < 0: nothing tracked)."""
         valid = x >= 0 and y >= 0
         t = self.time_of(frame_id, t_capture_ns, chain_fps)
@@ -242,7 +242,7 @@ class Kinematics(Module):
         return Observation(frame_id, t_capture_ns, t_capture_source,
                            float(x) if valid else -1.0, float(y) if valid else -1.0,
                            float(orientation), float(area) if valid else 0.0,
-                           float(v), float(h), float(w), float(dt), bool(valid))
+                           float(v), float(h), float(w), float(dt), bool(valid), float(wall_time))
 
     def step(self, packet: FramePacket) -> Observation:
         out = packet.get(self.source) or {}
@@ -252,7 +252,7 @@ class Kinematics(Module):
         f = packet.frame
         chain_fps = getattr(packet.chain, 'fps', None)
         return self.observe(f.frame_id, f.t_capture_ns, x, y, o[0] if o else 0.0,
-                            out.get('area', 0.0), f.t_capture_source, chain_fps)
+                            out.get('area', 0.0), f.t_capture_source, chain_fps, f.wall_time)
 
     def log_fields(self, obs: Observation):
         return {'velocity': obs.velocity, 'heading': obs.heading,

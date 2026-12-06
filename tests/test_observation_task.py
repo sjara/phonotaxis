@@ -107,6 +107,7 @@ def test_kinematics_inline_reads_tracker_output():
     k.step(p0)
     o = k.step(p1)
     assert o.valid and o.velocity == pytest.approx(200) and o.area == 50.0 and o.t_capture_source == 0
+    assert o.wall_time == 0.0
     assert k.log_fields(o)['velocity'] == pytest.approx(200)
 
 
