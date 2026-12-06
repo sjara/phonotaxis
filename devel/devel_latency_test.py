@@ -7,6 +7,10 @@ and plays the sound simultaneously. Both signals can be recorded on an
 oscilloscope to measure the latency.
 
 Requires config.py with ARDUINO_PORT, OUTPUT_PINS, and SOUND_BACKEND set.
+With SOUND_BACKEND = 'stream' (StreamingSoundPlayer) the sound is built at
+STREAM_SAMPLERATE and its block size is STREAM_BLOCKSIZE; try 64, 128 and 256.
+The status bar then also shows the engine's own play() -> DAC estimate, to
+compare with the oscilloscope.
 """
 
 import sys
@@ -113,7 +117,8 @@ class LatencyTestWindow(QMainWindow):
         duration = self.dur_spin.value()
 
         # Build the sound
-        sound = Sound(duration, SAMPLERATE, nchannels=2)
+        srate = getattr(self.sound_player, 'samplerate', SAMPLERATE)
+        sound = Sound(duration, srate, nchannels=2)
         sound.add_tone(freq, amp=amp, channel='all')
         sound.apply_rise_fall()
         self.sound_player.set_sound(1, sound)
@@ -129,8 +134,19 @@ class LatencyTestWindow(QMainWindow):
             from PyQt6.QtCore import QTimer
             QTimer.singleShot(int(duration * 1000), lambda: self._reset_output(pin_name))
 
-        self.status_bar.showMessage(
-            f'Triggered: {pin_name}, {freq:.0f} Hz, amp={amp:.2f}, dur={duration:.2f}s')
+        msg = f'Triggered: {pin_name}, {freq:.0f} Hz, amp={amp:.2f}, dur={duration:.2f}s'
+        if hasattr(self.sound_player, 'get_log'):
+            from PyQt6.QtCore import QTimer
+            QTimer.singleShot(200, lambda: self._show_engine_latency(msg))
+        self.status_bar.showMessage(msg)
+
+    def _show_engine_latency(self, msg):
+        from phonotaxis.soundengine import trigger_to_dac_ms
+        lat = trigger_to_dac_ms(self.sound_player.get_log())
+        if len(lat):
+            self.status_bar.showMessage(
+                f'{msg} | engine estimate play()->DAC {lat[-1]:.2f} ms '
+                f'(block {self.sound_player.blocksize}, underflows {self.sound_player.underflow_count})')
 
     def _reset_output(self, pin_name):
         if pin_name in self.output_pins:

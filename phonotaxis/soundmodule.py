@@ -10,6 +10,8 @@ import random
 import numpy as np
 import scipy.io.wavfile
 
+from .timing import probes
+
 # Temporary parameters
 SOUND_DURATION = 0.5  # seconds
 SOUND_FREQUENCY = 440  # Hz (A4 note)
@@ -104,7 +106,9 @@ class SoundPlayer():
         if sound_id > 0:
             if sound_id in self.sounds:
                 sound = self.sounds[sound_id]
+                probes.stamp('sound.play')
                 sd.play(sound.wave, sound.srate, device=self.device)
+                probes.stamp('sound.play_returned')
             else:
                 print(f"Warning: Sound ID {sound_id} not found")
         else:
@@ -260,9 +264,12 @@ def create_player():
     """
     Instantiate and return the appropriate sound player based on config.SOUND_BACKEND.
 
-    Returns an AlsaPlayer if SOUND_BACKEND is 'alsa', otherwise a SoundPlayer.
+    Returns an AlsaPlayer if SOUND_BACKEND is 'alsa', a StreamingSoundPlayer
+    (one persistent stream; see soundengine.py) if it is 'stream', otherwise a
+    SoundPlayer.
     Config keys used: SOUND_BACKEND, SOUND_DEVICE, ALSA_DEVICE, ALSA_SAMPLERATE,
-    ALSA_PERIOD_SIZE.
+    ALSA_PERIOD_SIZE, STREAM_DEVICE, STREAM_SAMPLERATE, STREAM_BLOCKSIZE,
+    STREAM_LATENCY.
     """
     try:
         from phonotaxis import config
@@ -276,6 +283,13 @@ def create_player():
         samplerate = getattr(config, 'ALSA_SAMPLERATE', 384000)
         period_size = getattr(config, 'ALSA_PERIOD_SIZE', 1024)
         return AlsaPlayer(device=device, samplerate=samplerate, period_size=period_size)
+    elif backend == 'stream':
+        from .soundengine import StreamingSoundPlayer
+        return StreamingSoundPlayer(
+            samplerate=getattr(config, 'STREAM_SAMPLERATE', SAMPLERATE),
+            device=getattr(config, 'STREAM_DEVICE', getattr(config, 'SOUND_DEVICE', None)),
+            blocksize=getattr(config, 'STREAM_BLOCKSIZE', 256),
+            latency=getattr(config, 'STREAM_LATENCY', 'low'))
     else:
         player = SoundPlayer()
         device = getattr(config, 'SOUND_DEVICE', None)
@@ -365,6 +379,7 @@ class AlsaPlayer():
                 print(f"Warning: Sound ID {sound_id} not found")
                 return
             sound = self.sounds[sound_id]
+            probes.stamp('sound.play')
             # Convert float64 [-1, 1] waveform to signed 32-bit PCM.
             wave_int32 = (sound.wave * 2147483647).astype(np.int32)
             # ALSA expects interleaved bytes.
@@ -377,6 +392,7 @@ class AlsaPlayer():
                     daemon=True,
                 )
                 self._playback_thread.start()
+            probes.stamp('sound.play_returned')
         else:
             print(f"Warning: Unrecognized control signal {sound_id} (reserved for future use)")
 
