@@ -19,6 +19,13 @@ virtualenvwrapper or uv on Linux). After installing, copy
 port, data path, etc.). For development without physical hardware, set
 `HARDWARE_INTERFACE = 'emulator'` in `config.py` (see `phonotaxis/emulator.py`).
 
+## Git workflow
+
+**Never commit directly to `main`.** Every change goes on a branch and is merged through a pull
+request. If there are uncommitted changes on `main`, move them to a branch (`git switch -c
+<branch>` carries them along) before committing: add them to the branch for the work they
+belong to, or open a separate PR if they are a different topic.
+
 ## Common commands
 
 ```bash
