@@ -197,13 +197,17 @@ class VideoThread(QThread):
         """Add an inline module (detector, control mapper, ...) at the end of the main chain."""
         return self.chain.add(module)
 
-    def add_task(self, task: TaskLogic, capacity: int = 100_000, lag_warning_ms: float = 20.0):
+    def add_task(self, task: TaskLogic, capacity: int = 100_000, lag_warning_ms: float = 20.0,
+                 control_output: Optional[LatestValue] = None):
         """
         Run *task* on every ``Observation``, in order, on its own thread (async lossless).
 
         Its events go to ``events``; its ``vars`` to a per-task log (one row per
         observation, keyed by frame_id); its newest output to ``task_updated``.
-        Add tasks before ``start()`` so no observation is missed.
+        Non-empty ``TaskOutput.control`` dicts are written to *control_output*
+        (e.g. ``StreamingSoundPlayer.steering``) with the observation's
+        frame_id and capture time.  Add tasks before ``start()`` so no
+        observation is missed.
         """
         if task.name in self.tasks:
             raise ValueError(f"duplicate task name '{task.name}'")
@@ -215,6 +219,8 @@ class VideoThread(QThread):
         entry = {'task': task, 'conn': conn, 'log': log, 'last_seq': 0}
 
         def on_output(out, log=log):
+            if out.control and control_output is not None:
+                control_output.write(dict(out.control), out.frame_id, out.t_capture_ns)
             if out.events:
                 self.events.emit(out.events)
             row = {'frame_id': out.frame_id, 't_capture_ns': out.t_capture_ns}
@@ -654,6 +660,14 @@ class EventRouter(QObject):
     state machine becomes active, ``on_activated`` is called (zones use it to
     re-arm, so an animal already inside a zone at the start gives an ``in``).
 
+    Delivery: by default each event is posted to the state machine from the
+    pipeline thread that produced it (``StateMachine.post_event``, with the
+    frame's capture time as the source time), without passing through the GUI
+    thread.  With a threaded controller the state machine processes it on its
+    control thread; otherwise in its own (GUI) thread's event loop.
+    ``via_gui=True`` keeps the older path (``VideoThread.event_emitted``, a
+    queued signal to this object, then ``process_input``).
+
     Usage (events from task logic, e.g. ``LocomotionTask`` emits ``Goalin``)::
 
         router = EventRouter(video_thread, inputs=['Goal'])
@@ -662,8 +676,9 @@ class EventRouter(QObject):
     """
 
     def __init__(self, video_thread=None, inputs: Optional[List[str]] = None, event_offset: int = 0,
-                 debug: bool = False, parent: Optional[QObject] = None):
+                 debug: bool = False, parent: Optional[QObject] = None, via_gui: bool = False):
         super().__init__(parent)
+        self.via_gui = via_gui
         self.video_thread = video_thread
         self.debug = debug
         self.event_offset = event_offset
@@ -673,8 +688,11 @@ class EventRouter(QObject):
         self.forwarded = 0
         self.events = {}
         self._number_inputs(inputs or [])
-        if video_thread is not None and hasattr(video_thread, 'event_emitted'):
-            video_thread.event_emitted.connect(self.on_event)
+        if video_thread is not None and hasattr(video_thread, 'events'):
+            if via_gui:
+                video_thread.event_emitted.connect(self.on_event)
+            else:
+                video_thread.events.add_listener(self._post)
 
     def _number_inputs(self, inputs):
         self.events = {}
@@ -712,8 +730,26 @@ class EventRouter(QObject):
     def on_activated(self):
         """Called in the GUI thread when the state machine becomes active."""
 
+    def _post(self, event):
+        """EventSink listener: runs on the pipeline thread that emitted *event*."""
+        sm = self.state_machine
+        if sm is None:
+            return
+        if not sm.is_active:
+            self._sm_was_active = False
+            return
+        idx = self.event_mapping.get(event.name)
+        if idx is None:
+            return
+        probes.stamp('router', event.frame_id)
+        self.forwarded += 1
+        if hasattr(sm, 'post_event'):
+            sm.post_event(idx, event.t_capture_ns, event.t_capture_source, event.frame_id)
+        else:
+            sm.process_input(idx)
+
     def on_event(self, event):
-        """Slot for ``VideoThread.event_emitted``."""
+        """Slot for ``VideoThread.event_emitted`` (``via_gui=True``)."""
         sm = self.state_machine
         if sm is None:
             return
@@ -729,7 +765,10 @@ class EventRouter(QObject):
         if self.debug:
             print(f"Event {event.name} (frame {event.frame_id}) -> state machine input {idx}")
         self.forwarded += 1
-        sm.process_input(idx)
+        if hasattr(sm, 'post_event'):
+            sm.post_event(idx, event.t_capture_ns, event.t_capture_source, event.frame_id)
+        else:
+            sm.process_input(idx)
 
 
 class VideoInterface(EventRouter):
@@ -765,7 +804,8 @@ class VideoInterface(EventRouter):
                  event_offset: int = 0,
                  debug: bool = False,
                  parent: Optional[QObject] = None,
-                 min_dwell_s: float = 0.0):
+                 min_dwell_s: float = 0.0,
+                 via_gui: bool = False):
         """
         Args:
             video_thread: VideoThread whose main chain evaluates the zones.
@@ -777,9 +817,11 @@ class VideoInterface(EventRouter):
             parent: parent QObject.
             min_dwell_s: time the centroid must stay inside (and outside) a
                 zone before the edge is emitted (capture time; default 0).
+            via_gui: deliver events through the GUI thread (see ``EventRouter``).
         """
         uses_chain = video_thread is not None and hasattr(video_thread, 'chain')
-        super().__init__(video_thread if uses_chain else None, [], event_offset, debug, parent)
+        super().__init__(video_thread if uses_chain else None, [], event_offset, debug, parent,
+                         via_gui=via_gui)
         self.zones = {}
         self.previous_zone_states = {}
         self.detector = None

@@ -260,9 +260,10 @@ class SoundPlayer():
         self.sounds.clear()
 
     
-def create_player():
+def create_player(backend=None):
     """
-    Instantiate and return the appropriate sound player based on config.SOUND_BACKEND.
+    Instantiate and return the appropriate sound player based on config.SOUND_BACKEND
+    (or *backend*, if given: 'alsa', 'stream' or 'portaudio').
 
     Returns an AlsaPlayer if SOUND_BACKEND is 'alsa', a StreamingSoundPlayer
     (one persistent stream; see soundengine.py) if it is 'stream', otherwise a
@@ -276,7 +277,8 @@ def create_player():
     except ImportError:
         config = None
 
-    backend = getattr(config, 'SOUND_BACKEND', 'portaudio')
+    if backend is None:
+        backend = getattr(config, 'SOUND_BACKEND', 'portaudio')
 
     if backend == 'alsa':
         device = getattr(config, 'ALSA_DEVICE', 'hw:1,0')

@@ -9,6 +9,11 @@ CAMERA_INDEX = 0
 # Calibrate per camera with devel/devel_e2e_latency.py.
 CAMERA_LATENCY_OFFSET_MS = 0.0
 
+# Run Python's garbage collector only in the GUI thread (on a timer) instead of
+# in whichever thread allocates (see phonotaxis/gcguard.py). Avoids collector
+# pauses in the video/audio threads and off-thread destruction of Qt objects.
+GC_IN_GUI_THREAD = True
+
 #HARDWARE_INTERFACE = 'arduino'  # Options: 'arduino', 'emulator'
 HARDWARE_INTERFACE = 'emulator'  # Options: 'arduino', 'emulator'
 

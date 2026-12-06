@@ -300,8 +300,30 @@ class StreamingSoundPlayer:
         """Wait until no triggered sound is playing."""
         return self._done.wait(timeout)
 
-    def connect_state_machine(self, state_machine) -> None:
-        state_machine.integerOutput.connect(self.play)
+    def connect_state_machine(self, state_machine, steering_on: Optional[int] = None,
+                              steering_off: Optional[int] = None) -> None:
+        """
+        Play the state machine's integer outputs (``integerOutput``).
+
+        ``steering_on`` / ``steering_off``: integer output codes that switch the
+        steered sound on / off instead of playing a sound (e.g. 100 and 101 in
+        the state matrix's ``integerOut``).  The connection is direct: with a
+        threaded controller the call runs on the control thread and never
+        waits for the GUI.
+        """
+        self._steering_codes = {}
+        if steering_on is not None:
+            self._steering_codes[int(steering_on)] = True
+        if steering_off is not None:
+            self._steering_codes[int(steering_off)] = False
+        state_machine.integerOutput.connect(self._on_integer_output if self._steering_codes else self.play)
+
+    def _on_integer_output(self, code: int) -> None:
+        codes = getattr(self, '_steering_codes', {})
+        if code in codes:
+            self.set_steering_enabled(codes[code])
+        else:
+            self.play(code)
 
     # -- steering -------------------------------------------------------------
 
@@ -314,6 +336,22 @@ class StreamingSoundPlayer:
         return self._steer_enabled
 
     # -- log ------------------------------------------------------------------
+
+    def append_to_file(self, h5file, group: str = 'soundLog') -> None:
+        """
+        Save the per-block log (``LOG_DTYPE`` columns) as datasets of *group*.
+
+        Its ``frame_id`` column joins with the video frame log
+        (``/videoTracking/frameLog``): together they give the capture -> DAC
+        latency of every block (``capture_to_dac_ms``).
+        """
+        log = self.get_log()
+        g = h5file.create_group(group)
+        for name in log.dtype.names:
+            g.create_dataset(name, data=log[name])
+        g.attrs['samplerate'] = self.samplerate
+        g.attrs['blocksize'] = self.blocksize
+        g.attrs['underflow_count'] = self.underflow_count
 
     def get_log(self) -> np.ndarray:
         """The logged blocks, oldest first (at most ``log_capacity``)."""

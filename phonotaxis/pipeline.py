@@ -173,6 +173,7 @@ class Event:
     t_capture_ns: int
     source: str = ''
     t_onset_ns: Optional[int] = None
+    t_capture_source: int = -1     # CaptureClock code of t_capture_ns (-1 unknown)
 
 
 @dataclass
@@ -432,6 +433,8 @@ class EventSink:
         h5group.create_dataset('t_onset_ns', data=np.array(
             [-1 if e.t_onset_ns is None else e.t_onset_ns for e, _ in log], dtype=np.int64))
         h5group.create_dataset('t_emit_ns', data=np.array([t for _, t in log], dtype=np.int64))
+        h5group.create_dataset('t_capture_source', data=np.array(
+            [e.t_capture_source for e, _ in log], dtype=np.int8))
 
 
 # ---------------------------------------------------------------------------

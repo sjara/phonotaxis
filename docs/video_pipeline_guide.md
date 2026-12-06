@@ -857,20 +857,55 @@ router.connect_state_machine(controller.state_machine)
 
 ### Events to the state machine
 
-The `EventSink` records every event and passes it on. In this version
-`VideoThread.event_emitted` carries each event to the GUI thread as a queued Qt signal, one
-per event (events are rare). There it is forwarded to the state machine:
-- `EventRouter(video_thread, inputs, event_offset)` numbers `{input}in` and `{input}out` with
-  the `StateMatrix` convention. It forwards only while the state machine is active.
-- `VideoInterface` is an `EventRouter` whose zones are evaluated by a `ZoneDetector` in the
-  main chain. Zones are checked on every processed frame instead of at the display rate.
-  - The API is unchanged: `add_zone`, `get_events`, `connect_state_machine`, `zones`.
-  - When the state machine starts, the zones are re-armed, so an animal already inside gives
-    an `in`, as before.
-  - Without a video thread, `on_frame_processed(t, frame, points)` evaluates the zones on the
-    given points, as before.
+The `EventSink` records every event and passes it on.
 
-Branch 4 replaces the Qt hop with `post_event` to a state machine on its own thread.
+**Routing.** `EventRouter(video_thread, inputs, event_offset)` numbers `{input}in` and
+`{input}out` with the `StateMatrix` convention. It posts each event from the pipeline thread
+that produced it, with `state_machine.post_event(index, t_capture_ns, t_capture_source,
+frame_id)`. The event never passes through the GUI thread. It is forwarded only while the
+state machine is active.
+
+`VideoInterface` is an `EventRouter` whose zones are evaluated by a `ZoneDetector` in the
+main chain, on every processed frame:
+- The API is unchanged: `add_zone`, `get_events`, `connect_state_machine`, `zones`.
+- When the state machine starts, the zones are re-armed, so an animal already inside gives
+  an `in`.
+- Without a video thread, `on_frame_processed(t, frame, points)` evaluates the zones on the
+  given points, as before.
+
+`via_gui=True` keeps the branch 3 path: `VideoThread.event_emitted`, a queued signal to the
+GUI thread, then `process_input`.
+
+**`post_event` / `process_input`** can be called from any thread:
+- From the state machine's own thread, the call is direct, as before.
+- From another thread, the event is queued to the state machine's thread and processed in
+  order with its timers.
+- **Where that thread is:**
+  - By default the state machine lives in the GUI thread, so a queued event waits for the
+    GUI's event loop.
+  - `SessionController(threaded=True)` moves the state machine and its timers to a
+    `ControlThread` (`phonotaxis/controlthread.py`). Events then never wait for the GUI.
+- **Control calls** from other threads (`set_state_matrix`, `start`, `stop`, `force_state`,
+  `pause`/`resume`, ...) are marshalled to the control thread and block until done.
+
+**Logged with each event:** the controller logs `source_timestamp` (when the event happened
+at its source: the frame's capture time, perf_counter ns, -1 if unknown) and
+`t_capture_source`. Both are saved in `/events` next to `timestamp`.
+`clock_pair_time` and `clock_pair_perf_counter_ns` (attributes) convert between the clocks.
+
+**Thread affinity with `threaded=True`:**
+
+| Connection | Runs in |
+|---|---|
+| Events (`post_event`, `process_input` from Arduino/emulator/video) | Control thread (queued) |
+| Controller logging (`eventLogged`, `stateChanged`) | GUI thread (queued) |
+| `outputChanged` → Arduino / emulator slots | Their thread (the GUI thread), queued: serial writes stay on the thread that already did them, so no lock is needed |
+| `integerOutput` → `StreamingSoundPlayer` / `SoundPlayer` (plain callables) | Control thread, direct |
+
+**Garbage collection:** `gui.create_app` installs `gcguard.GuiThreadGC` unless
+`config.GC_IN_GUI_THREAD = False`. Python's cyclic collector then runs on a GUI-thread timer
+instead of in whichever thread allocates. That avoids collector pauses in the pipeline and
+audio threads, and the destruction of Qt objects off their thread, which can crash PyQt.
 
 ### Recorders: `select` and `transform`
 
@@ -1097,6 +1132,8 @@ test.
 | `phonotaxis.kinematics` | `Kinematics`, `KinematicsState`, `kinematics_core` |
 | `phonotaxis.detectors` | `ZoneDetector`, `ThresholdDetector`, `EdgeDetector`, `ControlMapper` |
 | `phonotaxis.task` | `TaskLogic`, `run_task` |
+| `phonotaxis.controlthread` | `ControlThread` |
+| `phonotaxis.gcguard` | `GuiThreadGC`, `install` |
 
 For the full state-machine and paradigm-file structure, see:
 - [`docs/state_matrix_guide.md`](state_matrix_guide.md) — event/transition model

@@ -43,6 +43,23 @@ steer.write({'azimuth': az, 'gain': 0.3}, frame_id=frame_id, t_capture_ns=t_capt
 player.set_steering_enabled(False)   # e.g. from a state's output code; fades out
 ```
 
+**Wiring in a paradigm:**
+- A `ControlMapper` in the main chain (or a task's `TaskOutput.control` with
+  `video_thread.add_task(task, control_output=player.steering)`) writes the steering value.
+- The state machine switches the steered sound on and off with integer output codes:
+
+```python
+from phonotaxis.detectors import ControlMapper
+
+video_thread.add_module(ControlMapper('azimuth', 'target_bearing', in_range=(-3.1416, 3.1416),
+                                      out_range=(-1, 1), output=player.steering))
+player.connect_state_machine(controller.state_machine, steering_on=100, steering_off=101)
+sm.add_state(name='steer', ..., integerOut=100)      # steered sound fades in
+```
+
+The `integerOutput` connection is direct. With `SessionController(threaded=True)` it runs on
+the control thread and never waits for the GUI.
+
 On every block the callback ramps the parameters linearly from the previous block's values to
 the newest ones, so changes do not click, and the tone's phase stays continuous.
 
@@ -73,6 +90,8 @@ Each row holds:
 
 - `trigger_to_dac_ms(log)` gives the latency from `play()` to the DAC time of the block where
   each sound started.
+- `player.append_to_file(h5file)` saves the log as `/soundLog` (pass the player in the
+  `SaveData` containers).
 - `capture_to_dac_ms(log)` gives the latency from the capture of the steering value's frame to
   the DAC, for every block. Joined with the video frame log on `frame_id`, it shows exactly
   which frame drove which audio.

@@ -741,6 +741,12 @@ def create_app(task_class: type) -> Tuple[QApplication, Any]:
 
     app = QApplication(sys.argv)
 
+    # Collect garbage in the GUI thread only (see phonotaxis/gcguard.py)
+    from phonotaxis import config
+    if getattr(config, 'GC_IN_GUI_THREAD', True):
+        from phonotaxis import gcguard
+        app._gc_guard = gcguard.install(app)
+
     # Create and show the main window
     window = task_class()
     window.show()

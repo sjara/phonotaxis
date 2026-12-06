@@ -81,6 +81,9 @@ class TaskLogic:
         out = self.step(obs)
         if out is None:
             out = TaskOutput(obs.frame_id, obs.t_capture_ns)
+        for e in out.events:
+            if e.t_capture_source < 0:
+                e.t_capture_source = obs.t_capture_source
         return out
 
     def step_batch(self, xs: Sequence[Observation]) -> List[TaskOutput]:

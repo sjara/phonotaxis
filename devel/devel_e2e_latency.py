@@ -7,10 +7,10 @@ the LED is switched on.  A brightness detector on the video (a ProcessWorker,
 like any paradigm worker) reports a point inside a video zone while the LED is
 lit.  Two event paths can be measured (``--path``):
 
-    chain (default, branch 3): camera -> capture thread -> main chain
-        (inline LED detector -> edge event) -> Qt queued signal
-        -> GUI thread: EventRouter -> StateMachine.process_input
-        -> integerOutput -> sound player.play() -> sound card
+    chain (default): camera -> capture thread -> main chain
+        (inline LED detector -> edge event) -> EventRouter -> post_event
+        -> state machine thread (the GUI thread, or a ControlThread with
+        --threaded) -> integerOutput -> sound player.play() -> sound card
     legacy: camera -> capture thread -> worker thread -> VideoThread display
         tick -> Qt queue -> GUI thread: VideoInterface zone edge
         -> StateMachine.process_input -> integerOutput -> play() -> sound card
@@ -119,6 +119,8 @@ def main():
     p.add_argument('--preview', action='store_true', help='Only print the ROI brightness; no trials')
     p.add_argument('--path', choices=('chain', 'legacy'), default='chain',
                    help='Event path to measure (see the description)')
+    p.add_argument('--threaded', action='store_true',
+                   help='Run the state machine on its own ControlThread')
     args = p.parse_args()
     roi = tuple(int(v) for v in args.roi.split(','))
 
@@ -157,6 +159,11 @@ def main():
     sm.set_state_timers(sm_def.get_state_timers())
     sm.set_state_outputs(sm_def.get_outputs())
     sm.set_integer_outputs(sm_def.get_integer_outputs())
+    control_thread = None
+    if args.threaded:
+        from phonotaxis.controlthread import ControlThread
+        control_thread = ControlThread()
+        control_thread.adopt(sm)
 
     if args.path == 'chain':
         vi = EventRouter(vt, inputs=['led'])
@@ -215,14 +222,16 @@ def main():
         for key in ('led_cmd_to_t_capture_ms', 'led_cmd_to_play_ms'):
             v = np.array([r[key] for r in rows if r[key] is not None])
             print(f"  {key:26s} {summarize_ms(v)}")
-        chain = (['arrival', 'main.start', 'main.end', 'event.ledin'] if args.path == 'chain'
-                 else ['arrival', 'led_detector.start', 'led_detector.end', 'emit'])
-        for hop, v in probes.hops(chain + ['slot', 'statemachine.input', 'sound.play',
+        chain = (['arrival', 'main.start', 'main.end', 'event.ledin', 'router'] if args.path == 'chain'
+                 else ['arrival', 'led_detector.start', 'led_detector.end', 'emit', 'slot'])
+        for hop, v in probes.hops(chain + ['statemachine.input', 'sound.play',
                                            'sound.play_returned']).items():
             print(f"  {hop:44s} {summarize_ms(v)}")
         print("Drops:", vt.drop_counts())
         print("Compare led_cmd_to_play_ms with the oscilloscope's LED-to-sound delay: the difference"
               "\nis the sound path (play() call to DAC output) plus the Arduino command delay.")
+        if control_thread is not None:
+            control_thread.release(sm)
         app.quit()
 
     def preview():

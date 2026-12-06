@@ -31,6 +31,8 @@ Example:
     >>> sm.force_state(1)  # Move to first behavioral state
 """
 
+import functools
+import threading
 import time
 import numpy as np
 from PyQt6 import QtCore
@@ -40,6 +42,42 @@ from .timing import probes
 
 
 PREFIX = " StateMachine:"
+
+
+def _in_own_thread(blocking: bool = True):
+    """
+    Run the decorated method in the state machine's own thread.
+
+    Called from that thread (always the case unless the machine was moved to a
+    ``ControlThread``): a direct call, as before.  Called from another thread:
+    the call is marshalled to the machine's thread, either blocking (the
+    caller waits; return value and exceptions are passed back) or queued
+    (returns immediately, runs in order with the machine's other events).
+    """
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(self, *args, **kwargs):
+            # Python thread identity, not QThread.currentThread(): calling Qt from
+            # plain Python threads creates adopted-thread wrappers that dangle
+            # once those threads exit.
+            if threading.get_ident() == self._owner_ident:
+                return fn(self, *args, **kwargs)
+            if not blocking:
+                self._call_queued.emit(functools.partial(fn, self, *args, **kwargs))
+                return None
+            box = {}
+
+            def job():
+                try:
+                    box['result'] = fn(self, *args, **kwargs)
+                except BaseException as e:   # re-raised in the caller's thread
+                    box['error'] = e
+            self._call_blocking.emit(job)
+            if 'error' in box:
+                raise box['error']
+            return box.get('result')
+        return wrapper
+    return deco
 
 
 class StateMachine(QtCore.QObject):
@@ -103,6 +141,10 @@ class StateMachine(QtCore.QObject):
     integerOutput = QtCore.pyqtSignal(int)   # integer output value
     forceStateTransition = QtCore.pyqtSignal(int)  # stateIndex - for external forced transitions
     eventProcessed = QtCore.pyqtSignal(int, float, int)  # eventIndex, timestamp, newState
+    # eventIndex, timestamp, newState, source time (perf_counter ns, or None), source clock (-1: none)
+    eventLogged = QtCore.pyqtSignal(int, float, int, object, int)
+    _call_blocking = QtCore.pyqtSignal(object)   # marshalled calls (see _in_own_thread)
+    _call_queued = QtCore.pyqtSignal(object)
     _stateTimerExpired = QtCore.pyqtSignal()  # stateTimer expiration internal signal
     
     def __init__(self, debug: bool = False):
@@ -140,11 +182,18 @@ class StateMachine(QtCore.QObject):
         self.current_state = 0
         self.is_active = False  # State machine is started/operational vs stopped
         self.is_processing = False  # Events are being processed vs suspended (default False until started)
-        self.suspended_events = []  # Store (event_index, timestamp) tuples during suspension
+        # (event_index, timestamp, source_time_ns, source_clock) tuples during suspension
+        self.suspended_events = []
         self.output_states = []
         
-        # Timer for state timeouts
-        self.state_timer = QtCore.QTimer()
+        # Python ident of the thread this object lives in (changed by ControlThread)
+        self._owner_ident = threading.get_ident()
+        # Marshalled calls from other threads run in this object's thread
+        self._call_blocking.connect(self._run_call, QtCore.Qt.ConnectionType.BlockingQueuedConnection)
+        self._call_queued.connect(self._run_call, QtCore.Qt.ConnectionType.QueuedConnection)
+
+        # Timer for state timeouts (a child, so it moves with the machine to a ControlThread)
+        self.state_timer = QtCore.QTimer(self)
         self.state_timer.setSingleShot(True)
         self.state_timer.timeout.connect(self._stateTimerExpired.emit)
         self._stateTimerExpired.connect(self._on_state_timer_expired)
@@ -152,6 +201,7 @@ class StateMachine(QtCore.QObject):
         # Connect force state transition signal
         self.forceStateTransition.connect(self._on_force_state_transition)
         
+    @_in_own_thread(blocking=True)
     def set_state_matrix(self, state_matrix: np.ndarray, timer_event_index: Optional[int] = None) -> None:
         """
         Set the state matrix for the state machine.
@@ -213,6 +263,7 @@ class StateMachine(QtCore.QObject):
             copy_size = min(len(old_timers), self.num_states)
             self.state_timers[:copy_size] = old_timers[:copy_size]
             
+    @_in_own_thread(blocking=True)
     def set_state_timers(self, state_timers: np.ndarray) -> None:
         """
         Set the state timers for the state machine.
@@ -249,6 +300,7 @@ class StateMachine(QtCore.QObject):
             
         self.state_timers = state_timers.astype(np.float64)
         
+    @_in_own_thread(blocking=True)
     def set_state_outputs(self, state_outputs: np.ndarray) -> None:
         """
         Set the state outputs for the state machine.
@@ -295,6 +347,7 @@ class StateMachine(QtCore.QObject):
         # Initialize output states
         self.output_states = [False] * self.num_outputs
         
+    @_in_own_thread(blocking=True)
     def set_integer_outputs(self, integer_outputs: np.ndarray) -> None:
         """
         Set the state integer outputs for the state machine.
@@ -330,6 +383,7 @@ class StateMachine(QtCore.QObject):
             
         self.integer_outputs = integer_outputs.astype(np.int32)
         
+    @_in_own_thread(blocking=True)
     def set_extra_timers(self, extra_timers_durations: np.ndarray, 
                         extra_timers_triggers: np.ndarray) -> None:
         """
@@ -409,12 +463,19 @@ class StateMachine(QtCore.QObject):
         
         # Create new timer objects
         for i in range(self.num_extra_timers):
-            timer = QtCore.QTimer()
+            timer = QtCore.QTimer(self)
             timer.setSingleShot(True)
-            # Use lambda with default argument to capture current index
-            timer.timeout.connect(lambda idx=i: self._on_extra_timer_expired(idx))
+            timer.setProperty('extra_timer_index', i)
+            timer.timeout.connect(self._on_extra_timeout)
             self.extra_timers.append(timer)
+
+    @QtCore.pyqtSlot()
+    def _on_extra_timeout(self) -> None:
+        timer = self.sender()
+        if timer is not None:
+            self._on_extra_timer_expired(int(timer.property('extra_timer_index')))
     
+    @_in_own_thread(blocking=True)
     def reset(self) -> None:
         """
         Reset the state machine to empty state.
@@ -461,6 +522,7 @@ class StateMachine(QtCore.QObject):
                 self.state_outputs is not None and 
                 self.state_timers is not None)
         
+    @_in_own_thread(blocking=True)
     def start(self) -> None:
         """
         Start the state machine.
@@ -481,6 +543,7 @@ class StateMachine(QtCore.QObject):
         # Always start at state 0 (END/waiting state)
         self.current_state = 0
         
+    @_in_own_thread(blocking=True)
     def stop(self) -> None:
         """
         Stop the state machine.
@@ -497,6 +560,7 @@ class StateMachine(QtCore.QObject):
         for timer in self.extra_timers:
             timer.stop()
             
+    @_in_own_thread(blocking=True)
     def pause(self) -> None:
         """
         Suspend event processing while continuing to log events.
@@ -519,6 +583,7 @@ class StateMachine(QtCore.QObject):
             raise RuntimeError("Cannot pause: state machine is not active")
         self.is_processing = False
         
+    @_in_own_thread(blocking=True)
     def resume(self, process_queued: bool = True) -> None:
         """
         Resume event processing after suspension.
@@ -539,13 +604,44 @@ class StateMachine(QtCore.QObject):
         
         if process_queued:
             # Process all queued events in order
-            for event_idx, original_timestamp in self.suspended_events:
+            for event_idx, original_timestamp, src, clock in self.suspended_events:
                 # Process the event with its original timestamp preserved
-                self._process_event(event_idx, original_timestamp)
+                self._process_event(event_idx, original_timestamp, src, clock)
         
         self.suspended_events.clear()
                    
-    def process_input(self, input_event: int) -> None:
+    # Internal slots are real Qt slots (pyqtSlot): PyQt runs undecorated Python
+    # methods through a proxy object that stays in the thread where connect()
+    # was called, so they would not follow the machine to a ControlThread.
+    @QtCore.pyqtSlot(object)
+    def _run_call(self, job) -> None:
+        job()
+
+    def _emit_event(self, event_index, timestamp, next_state, source_time=None, source_clock=-1):
+        self.eventProcessed.emit(event_index, timestamp, int(next_state))
+        self.eventLogged.emit(event_index, timestamp, int(next_state), source_time, int(source_clock))
+
+    def post_event(self, input_event: int, source_time: Optional[int] = None,
+                   source_clock: int = -1, frame_id: Optional[int] = None) -> None:
+        """
+        Thread-safe ``process_input``: callable from any thread, never blocks.
+
+        From another thread the event is queued to the machine's thread and
+        processed in order with its timers and other events.
+
+        Args:
+            input_event: input event index.
+            source_time: when the event happened, on the perf_counter clock in ns
+                (e.g. the capture time of the video frame it was detected on).
+            source_clock: how ``source_time`` was obtained (a ``CaptureClock``
+                code for video events; -1 unknown).
+            frame_id: video frame the event came from (latency probes only).
+        """
+        self.process_input(input_event, source_time, source_clock, frame_id)
+
+    @_in_own_thread(blocking=False)
+    def process_input(self, input_event: int, source_time: Optional[int] = None,
+                      source_clock: int = -1, frame_id: Optional[int] = None) -> None:
         """
         Process an input event and potentially transition to a new state.
         
@@ -559,6 +655,13 @@ class StateMachine(QtCore.QObject):
         
         Args:
             input_event: Input event index
+            source_time: optional time of the event at its source (perf_counter ns),
+                logged with the event (see ``post_event``)
+            source_clock: how ``source_time`` was measured (-1 unknown)
+            frame_id: optional video frame of the event (latency probes)
+
+        Called from another thread, the event is queued to the machine's thread
+        (see ``post_event``).
         
         Raises:
             RuntimeError: If state machine is not configured
@@ -570,7 +673,7 @@ class StateMachine(QtCore.QObject):
         """
         if not self.is_active:
             return
-        probes.stamp('statemachine.input')
+        probes.stamp('statemachine.input', frame_id)
 
         if not self.is_configured():
             raise RuntimeError("State machine is not configured")
@@ -584,16 +687,16 @@ class StateMachine(QtCore.QObject):
         # If processing is suspended, queue the event for later processing
         if not self.is_processing:
             timestamp = time.time()
-            self.suspended_events.append((input_event, timestamp))
+            self.suspended_events.append((input_event, timestamp, source_time, source_clock))
             # Still emit signal so event is logged
             next_state = self.state_matrix[self.current_state, input_event]
-            self.eventProcessed.emit(input_event, timestamp, next_state)
+            self._emit_event(input_event, timestamp, next_state, source_time, source_clock)
             if self.debug:
                 print(f"{PREFIX} Event {input_event} queued during suspension (would go to state {next_state})")
             return
             
         # Delegate to unified event processing method
-        self._process_event(input_event)
+        self._process_event(input_event, None, source_time, source_clock)
             
     def connect_input_signal(self, signal: QtCore.pyqtSignal, input_event: int) -> None:
         """
@@ -639,6 +742,7 @@ class StateMachine(QtCore.QObject):
             
         return self.output_states[output]
         
+    @_in_own_thread(blocking=True)
     def set_state_timer(self, state: int, duration: float) -> None:
         """
         Set the timer duration for a state.
@@ -671,6 +775,7 @@ class StateMachine(QtCore.QObject):
         if state == self.current_state and self.is_active:
             self._start_state_timer()
             
+    @_in_own_thread(blocking=True)
     def force_state(self, state_index: int) -> None:
         """
         Force a transition to a specific state, bypassing the state matrix.
@@ -701,9 +806,10 @@ class StateMachine(QtCore.QObject):
         if self.is_active and state_index != self.current_state:
             # Emit eventProcessed signal for forced transitions with event ID -1
             timestamp = time.time()
-            self.eventProcessed.emit(-1, timestamp, state_index)
+            self._emit_event(-1, timestamp, state_index)
             self._enter_state(state_index)
 
+    @_in_own_thread(blocking=True)
     def force_output(self, output: int, value: bool) -> None:
         """
         Force an output to a specific value, bypassing normal state-based output control.
@@ -802,6 +908,7 @@ class StateMachine(QtCore.QObject):
         if timer_duration != float('inf') and timer_duration >= 0:
             self.state_timer.start(round(timer_duration * 1000))  # Convert to milliseconds
             
+    @QtCore.pyqtSlot()
     def _on_state_timer_expired(self) -> None:
         """Handle state timer expiration as a special input event."""
         if not self.is_active or not self.is_configured():
@@ -810,10 +917,10 @@ class StateMachine(QtCore.QObject):
         # If processing is suspended, queue the timer event just like input events
         if not self.is_processing:
             timestamp = time.time()
-            self.suspended_events.append((self.timer_event_index, timestamp))
+            self.suspended_events.append((self.timer_event_index, timestamp, None, -1))
             # Still emit signal so event is logged
             next_state = self.state_matrix[self.current_state, self.timer_event_index]
-            self.eventProcessed.emit(self.timer_event_index, timestamp, next_state)
+            self._emit_event(self.timer_event_index, timestamp, next_state)
             if self.debug:
                 print(f"{PREFIX} State timer event queued during suspension (would go to state {next_state})")
             return
@@ -869,10 +976,10 @@ class StateMachine(QtCore.QObject):
         # If processing is suspended, queue the extra timer event just like other events
         if not self.is_processing:
             timestamp = time.time()
-            self.suspended_events.append((extra_timer_event_index, timestamp))
+            self.suspended_events.append((extra_timer_event_index, timestamp, None, -1))
             # Still emit signal so event is logged
             next_state = self.state_matrix[self.current_state, extra_timer_event_index]
-            self.eventProcessed.emit(extra_timer_event_index, timestamp, next_state)
+            self._emit_event(extra_timer_event_index, timestamp, next_state)
             if self.debug:
                 print(f"{PREFIX} Extra timer {timer_idx} event queued during suspension (would go to state {next_state})")
             return
@@ -880,7 +987,8 @@ class StateMachine(QtCore.QObject):
         # Process this as an event
         self._process_event(extra_timer_event_index)
         
-    def _process_event(self, event_index: int, timestamp: Optional[float] = None) -> None:
+    def _process_event(self, event_index: int, timestamp: Optional[float] = None,
+                       source_time: Optional[int] = None, source_clock: int = -1) -> None:
         """
         Unified method to process any event (input or timer) and potentially transition to a new state.
         
@@ -903,12 +1011,13 @@ class StateMachine(QtCore.QObject):
         next_state = self.state_matrix[self.current_state, event_index]
         
         # Emit signal for event processing (regardless of whether state changes)
-        self.eventProcessed.emit(event_index, timestamp, next_state)
+        self._emit_event(event_index, timestamp, next_state, source_time, source_clock)
         
         # Transition to next state if it's different
         if next_state != self.current_state:
             self._enter_state(next_state)
             
+    @QtCore.pyqtSlot(int)
     def _on_force_state_transition(self, state_index: int) -> None:
         """Handle forced state transition via signal."""
         if not self.is_configured():

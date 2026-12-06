@@ -99,6 +99,13 @@ class Detector(Module):
             packet.events.extend(events)
         return events
 
+
+def _stamp_clock(events: List[Event], obs: Observation) -> List[Event]:
+    for e in events:
+        if e.t_capture_source < 0:
+            e.t_capture_source = obs.t_capture_source
+    return events
+
     def log_fields(self, events):
         return {}
 
@@ -203,7 +210,7 @@ class ZoneDetector(Detector):
             ev = self._edges[z].update(point_in_zone(x, y, kind, coords), obs.frame_id, obs.t_capture_ns)
             if ev is not None:
                 events.append(ev)
-        return events
+        return _stamp_clock(events, obs)
 
     def log_fields(self, events):
         return {f'{z}.inside': e.level for z, e in self._edges.items()}
@@ -281,7 +288,7 @@ class ThresholdDetector(Detector):
     def process(self, obs: Observation) -> List[Event]:
         self.raw = self.condition(obs)
         ev = self.edge.update(self.raw, obs.frame_id, obs.t_capture_ns)
-        return [ev] if ev is not None else []
+        return _stamp_clock([ev], obs) if ev is not None else []
 
     def log_fields(self, events):
         return {'active': self.active}
