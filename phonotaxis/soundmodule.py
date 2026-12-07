@@ -263,11 +263,12 @@ class SoundPlayer():
 def create_player(backend=None):
     """
     Instantiate and return the appropriate sound player based on config.SOUND_BACKEND
-    (or *backend*, if given: 'alsa', 'stream' or 'portaudio').
+    (or *backend*, if given: 'alsa', 'stream', 'null' or 'portaudio').
 
     Returns an AlsaPlayer if SOUND_BACKEND is 'alsa', a StreamingSoundPlayer
-    (one persistent stream; see soundengine.py) if it is 'stream', otherwise a
-    SoundPlayer.
+    (one persistent stream; see soundengine.py) if it is 'stream', a silent
+    StreamingSoundPlayer on a ``NullOutputStream`` (no sound card; for
+    development and tests) if it is 'null', otherwise a SoundPlayer.
     Config keys used: SOUND_BACKEND, SOUND_DEVICE, ALSA_DEVICE, ALSA_SAMPLERATE,
     ALSA_PERIOD_SIZE, STREAM_DEVICE, STREAM_SAMPLERATE, STREAM_BLOCKSIZE,
     STREAM_LATENCY.
@@ -285,6 +286,12 @@ def create_player(backend=None):
         samplerate = getattr(config, 'ALSA_SAMPLERATE', 384000)
         period_size = getattr(config, 'ALSA_PERIOD_SIZE', 1024)
         return AlsaPlayer(device=device, samplerate=samplerate, period_size=period_size)
+    elif backend == 'null':
+        from .soundengine import StreamingSoundPlayer, NullOutputStream
+        return StreamingSoundPlayer(
+            samplerate=getattr(config, 'STREAM_SAMPLERATE', SAMPLERATE),
+            blocksize=getattr(config, 'STREAM_BLOCKSIZE', 256),
+            stream_factory=NullOutputStream)
     elif backend == 'stream':
         from .soundengine import StreamingSoundPlayer
         return StreamingSoundPlayer(

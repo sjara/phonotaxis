@@ -48,7 +48,7 @@ def stats(name, v_ms, ref_ms=None):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--source', required=True, help='cv2:N, file:PATH, aravis:N or pyspin:N')
+    p.add_argument('--source', required=True, help='cv2:N, file:PATH, aravis:N, pyspin:N, synthetic, mouse (phonotaxis/sources.py)')
     p.add_argument('--duration', type=float, default=10.0)
     p.add_argument('--fps', type=float, default=None, help='Set the camera frame rate first')
     args = p.parse_args()

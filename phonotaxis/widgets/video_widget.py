@@ -5,7 +5,7 @@ Video display widget for phonotaxis applications.
 import cv2
 import math
 from PyQt6.QtWidgets import QWidget, QLabel, QVBoxLayout, QHBoxLayout, QCheckBox, QPushButton
-from PyQt6.QtCore import Qt, QPointF
+from PyQt6.QtCore import Qt, QPointF, QEvent, pyqtSignal
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QColor, QPen, QPolygonF
 from .slider_widget import SliderWidget
 
@@ -28,9 +28,15 @@ class VideoWidget(QWidget):
         initzone_radius (int): Initial initiation zone radius. Default is 80.
         mask_radius (int): Initial mask radius. Default is 240.
     """
+    #: Mouse position over the video, in image coordinates (x, y), or None when
+    #: the mouse leaves it.  ``connect_mouse_source`` feeds it to a simulated camera.
+    image_mouse_moved = pyqtSignal(object)
+
     def __init__(self, controls=False, threshold=50, minarea=4000, 
                  initzone_radius=80, mask_radius=240):
         super().__init__()
+        self._display_geom = None   # (frame w, frame h, pixmap w, pixmap h) of the last frame
+        self.overlays = []          # callables (painter, scale_x, scale_y), see add_overlay
         #self.setGeometry(100, 100, 800, 600)
         self.layout = QVBoxLayout(self)
         self.layout.setSpacing(2)  # Reduce spacing between widgets
@@ -41,6 +47,8 @@ class VideoWidget(QWidget):
         # Set minimum size to match the expected video display size (640x480)
         self.video_label.setMinimumSize(640, 480)
         self.layout.addWidget(self.video_label)
+        self.video_label.setMouseTracking(True)
+        self.video_label.installEventFilter(self)
         
         # Store first point trail (list of (x, y) tuples)
         self.first_point_trail = []
@@ -230,6 +238,36 @@ class VideoWidget(QWidget):
             else:
                 self.play_pause_button.setText("Pause")
 
+    def label_to_image(self, x: float, y: float):
+        """Image coordinates of a point on the video label, or None outside the image."""
+        if self._display_geom is None:
+            return None
+        w, h, pw, ph = self._display_geom
+        ox = (self.video_label.width() - pw) / 2.0      # the pixmap is centred in the label
+        oy = (self.video_label.height() - ph) / 2.0
+        ix, iy = (x - ox) * w / pw, (y - oy) * h / ph
+        if 0 <= ix < w and 0 <= iy < h:
+            return (ix, iy)
+        return None
+
+    def eventFilter(self, obj, event):
+        if obj is self.video_label:
+            if event.type() == QEvent.Type.MouseMove:
+                pos = event.position()
+                self.image_mouse_moved.emit(self.label_to_image(pos.x(), pos.y()))
+            elif event.type() == QEvent.Type.Leave:
+                self.image_mouse_moved.emit(None)
+        return super().eventFilter(obj, event)
+
+    def add_overlay(self, fn):
+        """Draw extra graphics on each frame: ``fn(painter, scale_x, scale_y)``, image
+        coordinates times the scale give pixmap coordinates."""
+        self.overlays.append(fn)
+
+    def connect_mouse_source(self, source):
+        """Drive a simulated camera (``SimulatedCamera(motion='mouse')``) with the mouse."""
+        self.image_mouse_moved.connect(source.set_target)
+
     def display_frame(self, frame, points=(), initzone=None, mask=None, contour=None):
         """
         Converts a grayscale frame to a QPixmap and displays it in the video label.
@@ -259,6 +297,7 @@ class VideoWidget(QWidget):
         # Calculate scale factor between original frame and the scaled QPixmap
         scale_x = p.width() / float(w) if w > 0 else 1.0
         scale_y = p.height() / float(h) if h > 0 else 1.0
+        self._display_geom = (w, h, p.width(), p.height())
         
         if initzone is not None and len(initzone):
             self.add_circular_roi(pixmap, initzone[:2], initzone[2], color=IZ_COLOR, scale_x=scale_x, scale_y=scale_y) # SkyBlue
@@ -287,6 +326,13 @@ class VideoWidget(QWidget):
                 if point[0] > 0:
                     self.add_point(pixmap, point, scale_x=scale_x, scale_y=scale_y)
         
+        if self.overlays:
+            painter = QPainter(pixmap)
+            try:
+                for fn in self.overlays:
+                    fn(painter, scale_x, scale_y)
+            finally:
+                painter.end()
         self.video_label.setPixmap(pixmap)
  
     def add_point(self, pixmap, point, scale_x=1.0, scale_y=1.0):

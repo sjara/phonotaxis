@@ -31,7 +31,11 @@ python examples/example_gui_minimal.py   # sanity check the install
 
 `examples/` contains runnable demonstrations of individual features
 (state matrices, Arduino I/O, video tracking, sounds) and of full paradigms;
-see `examples/README.md` for an index. `devel/` contains lower-level scripts
+see `examples/README.md` for an index. `examples/pipeline/` has one example
+per video-pipeline module; they run without a rig on the simulated camera
+(`--source mouse` / `synthetic`, `phonotaxis/simsources.py`) and
+`tests/test_examples.py` runs them all headless. When adding or changing a
+pipeline module, add or update its example. `devel/` contains lower-level scripts
 for exercising external libraries/devices directly (Arduino, cameras, sound)
 during development of the framework itself — not part of the public API.
 `old/` is legacy/superseded code kept for reference only; do not build on it.

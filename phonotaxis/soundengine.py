@@ -161,6 +161,66 @@ def _default_stream_factory(**kwargs):
     return sd.OutputStream(**kwargs)
 
 
+class NullOutputStream:
+    """
+    A silent stand-in for ``sounddevice.OutputStream`` (no sound card needed).
+
+    A thread calls the audio callback once per block, paced in real time, and
+    reports a fixed output latency (``latency_s``) in ``time_info``, so the
+    engine runs, steers and logs exactly as with a sound card.  The output is
+    discarded; ``levels`` holds the peak of each channel in the last block
+    (for displays).  Use it with ``StreamingSoundPlayer(stream_factory=
+    NullOutputStream)`` or ``soundmodule.create_player(backend='null')``.
+    """
+
+    def __init__(self, samplerate=44100, blocksize=256, channels=2, callback=None,
+                 latency_s: float = 0.005, **_ignored):
+        self.samplerate = float(samplerate)
+        self.blocksize = int(blocksize) or 256
+        self.channels = int(channels)
+        self.callback = callback
+        self.latency_s = latency_s if isinstance(latency_s, float) else 0.005
+        self.levels = np.zeros(self.channels)
+        self.blocks = 0
+        self._run = False
+        self._thread = None
+
+    def start(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._run = True
+        self._thread = threading.Thread(target=self._loop, daemon=True, name='null-audio')
+        self._thread.start()
+
+    def _loop(self):
+        from types import SimpleNamespace
+        buf = np.zeros((self.blocksize, self.channels), dtype=np.float32)
+        status = SimpleNamespace(output_underflow=False)
+        period = self.blocksize / self.samplerate
+        t_next = time.perf_counter()
+        while self._run:
+            t_next += period
+            delay = t_next - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+            else:
+                t_next = time.perf_counter()           # fell behind: no catch-up burst
+            now = time.perf_counter()
+            info = SimpleNamespace(currentTime=now, outputBufferDacTime=now + self.latency_s)
+            self.callback(buf, self.blocksize, info, status)
+            self.levels = np.abs(buf).max(axis=0)
+            self.blocks += 1
+
+    def stop(self):
+        self._run = False
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+    def close(self):
+        self.stop()
+
+
 class StreamingSoundPlayer:
     """
     Persistent-stream sound player with triggered and steered sounds.

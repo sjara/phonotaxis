@@ -105,7 +105,7 @@ class LedModule(Module):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--source', required=True, help='cv2:N, aravis:N or pyspin:N')
+    p.add_argument('--source', required=True, help='cv2:N, aravis:N, pyspin:N (or synthetic for a dry run; phonotaxis/sources.py)')
     p.add_argument('--fps', type=float, default=None)
     p.add_argument('--led-pin', required=True, help='Name of an output in config.OUTPUT_PINS')
     p.add_argument('--roi', required=True, help='x,y,r of the LED in the image (pixels)')

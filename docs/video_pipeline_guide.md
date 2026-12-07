@@ -37,10 +37,11 @@ pipeline. The design rationale is in
 13. [Saved Data](#saved-data)
 14. [Replay](#replay)
 15. [Capture Backends (VideoSource)](#capture-backends-videosource)
-16. [Custom Asynchronous Workers (ResultBus, ProcessWorker)](#custom-asynchronous-workers-resultbus-processworker)
-17. [Performance Notes & Tuning](#performance-notes--tuning)
-18. [Benchmarks, Probes and the Latency Budget](#benchmarks-probes-and-the-latency-budget)
-19. [Module Reference](#module-reference)
+16. [Emulation and Examples (No Rig Needed)](#emulation-and-examples-no-rig-needed)
+17. [Custom Asynchronous Workers (ResultBus, ProcessWorker)](#custom-asynchronous-workers-resultbus-processworker)
+18. [Performance Notes & Tuning](#performance-notes--tuning)
+19. [Benchmarks, Probes and the Latency Budget](#benchmarks-probes-and-the-latency-budget)
+20. [Module Reference](#module-reference)
 
 ---
 
@@ -810,6 +811,34 @@ video_thread = VideoThread(camera_index=MyCamera(), tracking=True)
 so a camera that reports zeros falls back to host time instead of failing. The rest of the
 pipeline needs no changes.
 
+**Choosing the source without code changes.** `phonotaxis.sources.open_source(spec)` turns a
+short string into a source: `mouse`, `synthetic[:figure8|circle|still]`, `synthetic-host`,
+`cv2:N`, `file:PATH`, `replay:PATH`, `aravis:N`, `pyspin:N`. The examples and devel scripts
+take it as `--source`; the default is `config.VIDEO_SOURCE` (or `mouse`).
+
+---
+
+## Emulation and Examples (No Rig Needed)
+
+Everything in this guide can be run on a development PC:
+
+| Rig part | Stand-in | How |
+|---|---|---|
+| FLIR camera | `SimulatedCamera` (`phonotaxis/simsources.py`): a dark blob drawn in real time, with hardware timestamps on its own clock (other epoch, 20 ppm drift), a frame counter, random transfer delays, and frames skipped if the reader falls behind | `--source synthetic` (moves by itself) or `--source mouse` (follows the mouse over a `VideoWidget`: `video_widget.connect_mouse_source(source)`) |
+| Webcam | `SimulatedCamera(clock='host')`: no hardware timestamp or counter, more arrival jitter | `--source synthetic-host` |
+| A session | the recording and its sidecar | `--source replay:PATH` |
+| Arduino inputs/outputs | `EmulatorWidget` (buttons and output lights) | `HARDWARE_INTERFACE = 'emulator'` |
+| Sound card | `NullOutputStream`: the audio callback runs in real time on a silent stream, with a fixed output latency, so steering and the DAC log work | `create_player(backend='null')`, `StreamingSoundPlayer(stream_factory=NullOutputStream)` |
+
+`SimulatedCamera(drop_every=N)` skips frames on purpose, to check the drop counters.
+
+**Examples, one module each:** `examples/pipeline/` (see its README) has an example per
+module: capture and timestamps, an inline module, kinematics, zones, thresholds, task logic,
+events to the state machine, sound steering, recording and replay. Each states its input and
+output and what to look for, runs on any `--source`, and prints a `RESULT` line that
+`tests/test_examples.py` checks on the simulated camera. Kinematics and task logic also have
+`--offline` modes that run the module on generated data, with no video or Qt at all.
+
 ---
 
 ## Custom Asynchronous Workers (ResultBus, ProcessWorker)
@@ -949,6 +978,8 @@ the new path has not yet been measured on the rig.
 | Module | Key exports |
 |---|---|
 | `phonotaxis.videosource` | `VideoSource`, `CV2VideoSource`, `ReplaySource`, `FrameInfo` |
+| `phonotaxis.sources` | `open_source`, `default_source_spec`, `is_replay` |
+| `phonotaxis.simsources` | `SimulatedCamera` |
 | `phonotaxis.timing` | `now_ns`, `CaptureClock`, `ClockMapper`, `probes`, `summarize_ms` |
 | `phonotaxis.pipeline` | `Module`, `FunctionModule`, `MainChain`, `AsyncLatest`, `AsyncLossless`, `Topic`, `FrameLog`, `FramePacket`, `Observation`, `Event`, `TaskOutput`, `EventSink`, `merge_plan_from_log` |
 | `phonotaxis.latest` | `LatestValue`, `Latest` |
@@ -959,11 +990,12 @@ the new path has not yet been measured on the rig.
 | `phonotaxis.videomodule` | `VideoThread`, `EventRouter`, `VideoInterface`, `VideoThreadBlackDetect` |
 | `phonotaxis.resultbus` | `WorkerResult`, `ResultBus`, `ResultRingBuffer`, `SharedBuffer` |
 | `phonotaxis.controlthread` | `ControlThread` |
-| `phonotaxis.soundengine` | `StreamingSoundPlayer`, `PannedTone` |
+| `phonotaxis.soundengine` | `StreamingSoundPlayer`, `PannedTone`, `NullOutputStream` |
 | `phonotaxis.gcguard` | `GuiThreadGC`, `install` |
 
 See also:
 - [`docs/state_matrix_guide.md`](state_matrix_guide.md): event/transition model
 - [`docs/paradigm_guide.md`](paradigm_guide.md): paradigm file structure, task logic
 - [`docs/sound_engine_guide.md`](sound_engine_guide.md): streaming sound engine and steering
-- `examples/`: runnable demonstrations (`example_video_tracking.py`, `example_initzone_and_ports.py`)
+- [`examples/pipeline/`](../examples/pipeline/README.md): one example per pipeline module
+- `examples/`: other runnable demonstrations (`example_video_tracking.py`, `example_initzone_and_ports.py`)
