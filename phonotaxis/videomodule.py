@@ -139,7 +139,7 @@ class VideoThread(QThread):
             self.capture_worker = FileCaptureWorker(
                 video_source=self.video_source,
                 publish_to_bus=self.result_bus,
-                fps_limit=None if replay else self.fps_limit,
+                fps_limit=0.0 if replay else self.fps_limit,   # 0: no pacing
                 loop=self.loop,
                 paused=self._paused
             )
