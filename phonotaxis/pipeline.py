@@ -835,13 +835,21 @@ class MainChain:
         frame_log: a ``FrameLog`` that receives one row per frame (optional).
         merge_plan: replay only: ``{frame_id: {source name: source frame_id}}``
               recorded in a previous run, so ``read_latest`` reproduces it.
+        process_every: process only frames with ``frame_id % process_every ==
+              0`` (default 1: every frame).  For tracking slower than the
+              camera, e.g. 3 on a 210 fps camera tracks at 70 fps; the
+              recorders still get every frame.  Frames left out this way are
+              counted in ``decimated``, not ``skipped`` (which counts frames
+              lost because the chain fell behind).  The frames kept are on a
+              fixed frame_id grid, so their intervals stay regular and a
+              replay keeps the same ones.
     """
 
     def __init__(self, source, name: str = 'main', fps: Optional[float] = None,
                  budget_fraction: float = 0.7, mode: str = 'live',
                  frame_log: Optional[FrameLog] = None,
                  merge_plan: Optional[Dict[int, Dict[str, int]]] = None,
-                 fail_fast: bool = False):
+                 fail_fast: bool = False, process_every: int = 1):
         if mode not in ('live', 'replay'):
             raise ValueError("mode must be 'live' or 'replay'")
         self.source = source
@@ -859,8 +867,10 @@ class MainChain:
         self.output = Topic(name)
         self.last_packet = LatestValue()
 
+        self.process_every = max(1, int(process_every))
         self.processed = 0
         self.skipped = 0
+        self.decimated = 0
         self.errors = 0
         self.budget_exceeded = 0
         self._totals = collections.deque(maxlen=1000)
@@ -916,9 +926,10 @@ class MainChain:
 
     @property
     def budget_ns(self) -> Optional[int]:
+        """Time budget per processed frame: a fraction of the interval between processed frames."""
         if not self.fps:
             return None
-        return int(self.budget_fraction * 1e9 / self.fps)
+        return int(self.budget_fraction * 1e9 * self.process_every / self.fps)
 
     # -- merges ----------------------------------------------------------------
 
@@ -960,19 +971,38 @@ class MainChain:
     def idle(self) -> bool:
         return not self._busy and self.source.empty()
 
+    def _selected(self, msg) -> bool:
+        k = self.process_every
+        return k <= 1 or msg.frame_id is None or msg.frame_id % k == 0
+
     def _next_frame(self):
+        """The next frame to process (live: the newest one on the grid), or None."""
         import queue
         try:
             msg = self.source.get(timeout=0.05)
         except queue.Empty:
             return None
         if self.mode == 'live':
+            # Newest frame; older selected frames are 'skipped' (the chain fell
+            # behind), frames off the process_every grid are 'decimated'.
+            chosen = msg if self._selected(msg) else None
+            if chosen is None:
+                self.decimated += 1
             while True:
                 try:
                     msg = self.source.get_nowait()
-                    self.skipped += 1
                 except queue.Empty:
                     break
+                if self._selected(msg):
+                    if chosen is not None:
+                        self.skipped += 1
+                    chosen = msg
+                else:
+                    self.decimated += 1
+            return chosen
+        if not self._selected(msg):
+            self.decimated += 1
+            return None
         return msg
 
     def _run(self):

@@ -236,8 +236,18 @@ video_thread.add_module(Speed())                  # runs on every processed fram
 - **Frames:** in live mode it takes the newest captured frame and counts the ones it skipped
   (`chain.skipped`). In replay mode it processes every frame in order.
 - **Order and timing:** it runs the inline modules in order and stamps each step's duration.
-- **Budget:** it checks a time budget of 70% of the frame interval at p99. If it is exceeded,
-  it warns and names the slow steps.
+- **Budget:** it checks a time budget of 70% of the interval between processed frames at
+  p99. If it is exceeded, it warns and names the slow steps.
+- **Tracking slower than the camera** (`process_every`, set with
+  `video_thread.set_tracking_fps(fps)` or `VideoThread(..., tracking_fps=fps)`): the chain
+  processes only frames with `frame_id % k == 0`, k = round(camera fps / fps), so the
+  processed frames stay evenly spaced (on a 210 fps camera: 60 → k = 4, 52.5 fps;
+  70 → k = 3). k follows the measured camera rate, with some hysteresis.
+  `video_thread.tracking_fps` is the rate in use. The frames left out are counted in
+  `chain.decimated`, not `skipped`. Everything downstream (kinematics, detectors, tasks,
+  frame log, display) sees only the processed frames, so a smoothing window or dwell given
+  in frames spans k times longer; anything in seconds is unchanged. Recorders still get
+  every captured frame.
 - **Errors:** an exception is recorded on that frame and the frame's remaining steps are
   skipped. A failed `update` warns. The chain keeps running.
 - **Parameter changes** (`chain.update(name, **params)`, `video_thread.update_module(...)`,
@@ -573,6 +583,11 @@ crop = video_thread.add_recorder('crop', transform=CropTransform(480, video_thre
 video_thread.start_recording(full_path, fps=30)
 crop.start_recording(crop_path, fps=210)
 ```
+
+With tracking slower than the camera (`set_tracking_fps`), the crop follows the newest
+tracked centroid, at most k − 1 frames old (`crop_center_frame_id` says which). The
+locomotion paradigm records the full image on the tracking grid
+(`EveryNth(video_thread.process_every)`) and a 480×480 crop at the camera rate.
 
 ---
 

@@ -33,6 +33,9 @@ CASES = {
     'events': ('ex07_events_to_state_machine.py', SIM + ['--duration', '4', '--threaded']),
     'steering': ('ex08_sound_steering.py', SIM + ['--duration', '3', '--sound', 'null']),
     'recording': ('ex09_recording.py', SIM + ['--duration', '2']),
+    'recording_tracking_rate': ('ex09_recording.py', ['--source', 'synthetic', '--fps', '200',
+                                                      '--track-fps', '50', '--every', '4',
+                                                      '--crop', '480', '--duration', '2']),
     'replay': ('ex10_replay.py', ['--seconds', '3', '--fps', '100']),
 }
 
@@ -42,7 +45,7 @@ def results(tmp_path_factory):
     env = dict(os.environ, QT_QPA_PLATFORM='offscreen')
     procs = {}
     for name, (script, args) in CASES.items():
-        extra = ['--out', str(tmp_path_factory.mktemp('rec'))] if name == 'recording' else []
+        extra = ['--out', str(tmp_path_factory.mktemp('rec'))] if name.startswith('recording') else []
         procs[name] = subprocess.Popen([sys.executable, script] + args + extra, cwd=EXAMPLES, env=env,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     out = {}
@@ -136,6 +139,14 @@ def test_recording_selection_and_crop(results):
     assert r['full']['id_steps'] == [7]
     assert r['crop']['frames'] > r['full']['frames']
     assert r['crop']['crop_size'] == [[240, 240]]
+
+
+def test_recording_with_slower_tracking(results):
+    r = _get(results, 'recording_tracking_rate')
+    assert r['tracking']['process_every'] == 4 and r['tracking']['tracked_on_grid']
+    assert r['crop']['id_steps'] == [1]                             # every camera frame
+    assert r['crop']['crop_size'] == [[480, 480]]
+    assert r['full']['id_steps'] == [4]                                 # the tracked frames
 
 
 def test_replay_is_deterministic(results):

@@ -615,6 +615,7 @@ class ProcessWorker:
 FALLBACK_ENCODER = 'libx264'
 _encoder_cache: dict = {}
 _encoder_cache_lock = threading.Lock()
+_encoder_probing: dict = {}       # encoder -> Event, set when its running test is done
 
 
 def _blank(v):
@@ -633,6 +634,13 @@ def encoder_available(encoder: str) -> bool:
     with _encoder_cache_lock:
         if encoder in _encoder_cache:
             return _encoder_cache[encoder]
+        running = _encoder_probing.get(encoder)
+        if running is None:
+            _encoder_probing[encoder] = threading.Event()
+    if running is not None:          # another thread is testing it: wait for its answer
+        running.wait(15)
+        with _encoder_cache_lock:
+            return _encoder_cache.get(encoder, False)
     cmd = [
         'ffmpeg', '-hide_banner', '-loglevel', 'error',
         '-f', 'lavfi', '-i', 'color=c=gray:s=256x256:d=0.1',
@@ -642,10 +650,11 @@ def encoder_available(encoder: str) -> bool:
     try:
         ok = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             timeout=10).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
+    except Exception:                # OSError, TimeoutExpired, ...: not usable
         ok = False
     with _encoder_cache_lock:
         _encoder_cache[encoder] = ok
+        _encoder_probing.pop(encoder).set()
     return ok
 
 
@@ -660,6 +669,12 @@ def resolve_encoder(encoder: str) -> str:
     print(f"[RecordWorker] WARNING: neither '{encoder}' nor '{FALLBACK_ENCODER}' is usable "
           f"(is ffmpeg installed?). Recording will fail.")
     return encoder
+
+
+def encoder_checked(encoder: str) -> bool:
+    """True once *encoder* has been tested (``encoder_available`` answers at once)."""
+    with _encoder_cache_lock:
+        return encoder in _encoder_cache
 
 
 def prewarm_encoder(encoder: str = 'h264_nvenc') -> None:

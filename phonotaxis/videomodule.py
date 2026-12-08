@@ -108,7 +108,8 @@ class VideoThread(QThread):
     task_updated = pyqtSignal(str, object)
 
     def __init__(self, camera_index=0, mode='grayscale', tracking=False, debug=False, fps_limit=None,
-                 loop=False, start_paused=False, replay=False, display_fps=60.0, merge_plan=None):
+                 loop=False, start_paused=False, replay=False, display_fps=60.0, merge_plan=None,
+                 tracking_fps=None):
         """
         Args:
             camera_index (int or str or VideoSource): Index of the camera, path to a video file, or a VideoSource.
@@ -124,6 +125,9 @@ class VideoThread(QThread):
             display_fps (float): Rate of ``frame_processed`` signals.
             merge_plan (dict, optional): Replay only: latest-value pairings
                 recorded in a previous frame log (``pipeline.merge_plan_from_log``).
+            tracking_fps (float, optional): Rate of the main chain (tracking,
+                kinematics, detectors, tasks), if lower than the camera's;
+                see ``set_tracking_fps``.  None: every frame.
         """
         super().__init__()
         self.camera_index = camera_index
@@ -134,6 +138,7 @@ class VideoThread(QThread):
         self._run_flag = True
         self.fps = None
         self.reported_fps = None
+        self._tracking_fps_target = tracking_fps
         self._fps_warned = False
         # Display hand-off: a signal is emitted only after the GUI thread has
         # taken the previous one (see _DisplayAck).
@@ -238,6 +243,46 @@ class VideoThread(QThread):
 
     def _update_tracker(self, **params):
         self.update_module(self.tracker_module.name, **params)
+
+    def set_tracking_fps(self, fps):
+        """
+        Run the main chain (tracking, kinematics, detectors, tasks) at about
+        *fps* instead of the camera rate; None or 0: every frame.
+
+        The chain processes every k-th frame (``frame_id % k == 0``, k =
+        round(camera fps / fps), at least 1), so the processed frames stay
+        evenly spaced: on a 210 fps camera, 60 gives k = 4 (52.5 fps) and 70
+        gives k = 3.  k follows the measured camera rate.  Recorders still get
+        every captured frame.  ``tracking_fps`` is the rate actually used.
+        Anything counted in frames (the kinematics smoothing window, a
+        detector's dwell in frames) then spans k times longer.
+        """
+        self._tracking_fps_target = fps
+        self._apply_tracking_rate(force=True)
+
+    def _apply_tracking_rate(self, force=False):
+        target, fps = self._tracking_fps_target, self.fps
+        current = self.chain.process_every
+        k = 1
+        if target and fps:
+            ratio = fps / float(target)
+            k = max(1, int(round(ratio)))
+            # Hysteresis: 210 / 60 = 3.5 must not flip between 3 and 4 as the
+            # measured rate moves a little; keep k unless clearly off.
+            if not force and current > 1 and abs(ratio - current) < 0.6:
+                k = current
+        if k != current:
+            self.chain.process_every = k
+
+    @property
+    def process_every(self) -> int:
+        """The main chain processes every ``process_every``-th frame."""
+        return self.chain.process_every
+
+    @property
+    def tracking_fps(self):
+        """Rate of the main chain (camera fps / ``process_every``); None before the start."""
+        return self.fps / self.chain.process_every if self.fps else None
 
     def set_kinematics(self, **params):
         """``smoothing_window``, ``dt_mode`` ('timestamp'/'nominal'), ``fps``, ``reset=True``."""
@@ -532,6 +577,7 @@ class VideoThread(QThread):
             return
         self.fps = measured
         self.chain.fps = measured
+        self._apply_tracking_rate()
         reported = self.reported_fps or 0.0
         if not self._fps_warned and abs(measured - reported) > self.FPS_MISMATCH * max(reported, 1e-9):
             self._fps_warned = True
@@ -561,6 +607,7 @@ class VideoThread(QThread):
 
         self.fps = self.reported_fps = self.capture_worker.fps
         self.chain.fps = self.fps
+        self._apply_tracking_rate()
         self.frame_log.start()
         for t in self.tasks.values():
             t['log'].start()
@@ -683,7 +730,9 @@ class VideoThread(QThread):
 
           'camera': frames the camera produced but never delivered (gaps in the
                     camera's frame counter), or None if the camera has no counter;
-          'main_chain': frames the main chain skipped because a newer one was waiting;
+          'main_chain': frames the main chain skipped because a newer one was waiting
+                    (frames left out on purpose by ``set_tracking_fps`` are
+                    not counted: see ``chain.decimated``);
           'bus': overwritten items per subscription, by publisher name;
           'skipped': inputs skipped by latest_only ProcessWorkers, by worker name;
           'recorder': frames lost before being written to video;

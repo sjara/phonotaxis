@@ -14,7 +14,7 @@ each other in order, but each runs on its own.
 | 6 | `ex06_task_logic.py` | `TaskLogic` | every `Observation` → `TaskOutput` (events, vars); commands. `--offline`: no video |
 | 7 | `ex07_events_to_state_machine.py` | `EventRouter`/`VideoInterface`, `StateMachine`, `ControlThread` | events → state transitions, with latency from frame capture |
 | 8 | `ex08_sound_steering.py` | `ControlMapper`, `StreamingSoundPlayer` | `Observation` → sound parameter in every audio block |
-| 9 | `ex09_recording.py` | `RecordWorker`, `EveryNth`, `CropTransform` | raw frames → videos + `.frames.csv` sidecars |
+| 9 | `ex09_recording.py` | `RecordWorker`, `EveryNth`, `CropTransform`, `set_tracking_fps` | raw frames → videos + `.frames.csv` sidecars; tracking slower than the camera |
 | 10 | `ex10_replay.py` | `ReplaySource` | recording → the same pipeline outputs, deterministic (no window) |
 
 Each script's docstring (`python ex0N_... .py --help`) explains the module and what to look
