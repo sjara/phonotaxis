@@ -17,7 +17,7 @@ from .modules import Tracker
 from .kinematics import Kinematics
 from .detectors import ZoneDetector, check_zone, point_in_zone
 from .task import TaskLogic, _TaskModule
-from .latest import LatestValue
+from .latest import LatestHistory, LatestValue
 from .resultbus import ResultBus, WorkerResult, SharedBuffer
 from .videosource import VideoSource, CV2VideoSource
 from .timing import probes
@@ -180,7 +180,8 @@ class VideoThread(QThread):
         self.events = EventSink()
         self.events.add_listener(self.event_emitted.emit)
         self.tasks: Dict[str, dict] = {}   # name -> {'task', 'conn', 'log'}
-        self.tracker_center = LatestValue()   # (cx, cy) of the last tracked frame
+        # (cx, cy) of the last tracked frames: newest with read(), of a given frame with at()
+        self.tracker_center = LatestHistory()
         self.chain.add_sink(self._publish_tracker_result)
         self.chain.add_sink(self._publish_observation)
 
@@ -251,8 +252,8 @@ class VideoThread(QThread):
 
         The chain processes every k-th frame (``frame_id % k == 0``, k =
         round(camera fps / fps), at least 1), so the processed frames stay
-        evenly spaced: on a 210 fps camera, 60 gives k = 4 (52.5 fps) and 70
-        gives k = 3.  k follows the measured camera rate.  Recorders still get
+        evenly spaced: on a 210 fps camera, 50 gives k = 4 (52.5 fps) and 70
+        gives k = 3 (60 is halfway: 3 at 209.9 fps).  k follows the measured camera rate.  Recorders still get
         every captured frame.  ``tracking_fps`` is the rate actually used.
         Anything counted in frames (the kinematics smoothing window, a
         detector's dwell in frames) then spans k times longer.

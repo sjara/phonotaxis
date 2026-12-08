@@ -11,6 +11,8 @@ Used for the async-latest connections of the video pipeline (for example
 sound-steering parameters read by the audio callback on every block).
 """
 
+import bisect
+import collections
 import time
 from typing import Any, NamedTuple, Optional
 
@@ -63,3 +65,46 @@ class LatestValue:
 
     def clear(self) -> None:
         self._item = None
+
+
+class LatestHistory(LatestValue):
+    """
+    A ``LatestValue`` that also keeps the last *maxlen* values, so a reader
+    that runs behind the writer can ask for the value *of a given frame*:
+    ``at(frame_id)`` returns the newest item written for that frame or an
+    earlier one.
+
+    Used for the tracked centroid: a recorder that crops around the animal
+    may write frame N after tracking has reached frame N + 50 (it buffers);
+    cropping N around the centroid of N + 50 would lead the animal.
+
+    Single writer, frame_ids increasing.  ``at`` takes a snapshot of the
+    history (one C-level copy, no lock).
+    """
+    __slots__ = ('_hist',)
+
+    def __init__(self, maxlen: int = 1024):
+        super().__init__()
+        self._hist = collections.deque(maxlen=maxlen)
+
+    def write(self, value: Any, frame_id: Optional[int] = None,
+              t_capture_ns: Optional[int] = None) -> Latest:
+        item = super().write(value, frame_id, t_capture_ns)
+        if frame_id is not None:
+            self._hist.append(item)
+        return item
+
+    def at(self, frame_id: Optional[int]) -> Optional[Latest]:
+        """Newest item with ``item.frame_id <= frame_id``; the oldest kept if
+        all are newer; the newest if *frame_id* is None; None if empty."""
+        if frame_id is None:
+            return self.read()
+        hist = tuple(self._hist)
+        if not hist:
+            return self.read()
+        i = bisect.bisect_right(hist, frame_id, key=lambda it: it.frame_id)
+        return hist[i - 1] if i > 0 else hist[0]
+
+    def clear(self) -> None:
+        super().clear()
+        self._hist.clear()

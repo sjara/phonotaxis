@@ -241,8 +241,8 @@ video_thread.add_module(Speed())                  # runs on every processed fram
 - **Tracking slower than the camera** (`process_every`, set with
   `video_thread.set_tracking_fps(fps)` or `VideoThread(..., tracking_fps=fps)`): the chain
   processes only frames with `frame_id % k == 0`, k = round(camera fps / fps), so the
-  processed frames stay evenly spaced (on a 210 fps camera: 60 → k = 4, 52.5 fps;
-  70 → k = 3). k follows the measured camera rate, with some hysteresis.
+  processed frames stay evenly spaced (on a 210 fps camera: 50 → k = 4, 52.5 fps;
+  70 → k = 3; 60 is halfway, and the rig camera's 209.9 fps gives k = 3). k follows the measured camera rate, with some hysteresis.
   `video_thread.tracking_fps` is the rate in use. The frames left out are counted in
   `chain.decimated`, not `skipped`. Everything downstream (kinematics, detectors, tasks,
   frame log, display) sees only the processed frames, so a smoothing window or dwell given
@@ -584,9 +584,12 @@ video_thread.start_recording(full_path, fps=30)
 crop.start_recording(crop_path, fps=210)
 ```
 
-With tracking slower than the camera (`set_tracking_fps`), the crop follows the newest
-tracked centroid, at most k − 1 frames old (`crop_center_frame_id` says which). The
-locomotion paradigm records the full image on the tracking grid
+`video_thread.tracker_center` is a `LatestHistory`: it keeps the last centroids by frame,
+so each frame is cropped around the centroid of the newest tracked frame *at or before it*,
+even while the recorder runs behind the tracking (it buffers up to 2 s, e.g. while ffmpeg
+starts). With tracking slower than the camera (`set_tracking_fps`), that centroid is
+usually up to k − 1 frames old, a few more when the recorder gets a frame before the
+tracking has processed it (`crop_center_frame_id` says which; on the rig with k = 3: 0–4). The locomotion paradigm records the full image on the tracking grid
 (`EveryNth(video_thread.process_every)`) and a 480×480 crop at the camera rate.
 
 ---

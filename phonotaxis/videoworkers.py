@@ -751,7 +751,10 @@ class CropTransform:
 
     The center is read from a ``LatestValue`` holding ``(cx, cy)`` (the
     ``VideoThread`` keeps one, ``tracker_center``, written by the main chain
-    on every tracked frame).  The crop is taken from the raw captured image,
+    on every tracked frame).  When it is a ``LatestHistory`` (as
+    ``tracker_center`` is), each frame is cropped around the centroid of the
+    newest tracked frame at or before it, even when the recorder runs behind
+    the tracking; otherwise around the newest centroid.  The crop is taken from the raw captured image,
     clamped inside it (zero-padded if the image is smaller than the crop),
     so every output frame has the same size.
 
@@ -776,7 +779,12 @@ class CropTransform:
 
     def _new_box(self, shape, frame_id):
         H, W = shape[:2]
-        item = self.center.read() if self.center is not None else None
+        if self.center is None:
+            item = None
+        elif hasattr(self.center, 'at'):       # LatestHistory: the centroid of this frame or before
+            item = self.center.at(frame_id)
+        else:
+            item = self.center.read()
         if item is not None and item.value is not None:
             cx, cy = item.value
             self._center_fid = -1 if item.frame_id is None else int(item.frame_id)

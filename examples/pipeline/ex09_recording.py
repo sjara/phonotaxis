@@ -18,10 +18,12 @@ Output:  two video files, each with a sidecar <video>.frames.csv: one row per
 
 --track-fps F runs the tracking (the main chain) at about F fps instead of
 the camera rate (video_thread.set_tracking_fps): it processes every k-th
-frame, k = round(camera fps / F).  The recorders still get every frame; the
-crop then follows the newest tracked centroid, at most k-1 frames old (its
-sidecar column crop_center_frame_id says which).  This is the locomotion
-paradigm's setup: tracking at ~60 fps, a 480x480 crop at 210 fps.
+frame, k = round(camera fps / F).  The recorders still get every frame.
+Each frame is cropped around the centroid of the newest tracked frame at or
+before it (tracker_center keeps the recent ones by frame, so this holds even
+while the recorder runs behind); with --track-fps that is about k-1 frames
+old or less (sidecar column crop_center_frame_id).  This is the locomotion
+paradigm's setup: tracking at ~60-70 fps, a 480x480 crop at 210 fps.
 
 Recording starts with the example and stops after --duration seconds
 (default 5); then the sidecars are read back and summarised.  Needs ffmpeg

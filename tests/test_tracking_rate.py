@@ -106,3 +106,29 @@ def test_tracking_at_a_fraction_while_the_crop_records_every_frame(qtbot, tmp_pa
     assert len(xs) > 10
     centre_ids = np.array([int(r['crop_center_frame_id']) for r in rows])
     assert (centre_ids[centre_ids >= 0] % 4 == 0).all()
+    known = centre_ids >= 0
+    assert (fids[known] - centre_ids[known] >= 0).all()           # never a later frame's centroid
+
+
+def test_latest_history_gives_the_value_of_a_frame_or_earlier():
+    from phonotaxis.latest import LatestHistory
+    h = LatestHistory(maxlen=5)
+    assert h.at(3) is None
+    for fid in (0, 3, 6, 9, 12, 15):
+        h.write((fid, fid), fid)
+    assert h.read().frame_id == 15
+    assert h.at(7).frame_id == 6 and h.at(9).frame_id == 9 and h.at(100).frame_id == 15
+    assert h.at(1).frame_id == 3                     # 0 fell out of the history: the oldest kept
+    assert h.at(None).frame_id == 15
+
+
+def test_a_late_recorder_crops_around_the_centroid_of_its_frame():
+    from phonotaxis.latest import LatestHistory
+    centers = LatestHistory()
+    for fid in range(0, 100, 4):                     # tracked every 4th frame, moving right
+        centers.write((100.0 + 10 * fid, 240.0), fid)
+    crop = CropTransform(100, centers)
+    img = np.zeros((480, 2000), np.uint8)
+    msg = WorkerResult(0.0, {}, 'capture', frame_id=42)   # the recorder is 55 frames behind
+    _, (x0, y0, w, h, cfid) = crop(img, msg)
+    assert cfid == 40 and x0 == int(round(100 + 10 * 40 - 50))
