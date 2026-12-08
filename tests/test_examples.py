@@ -21,6 +21,8 @@ SIM = ['--source', 'synthetic', '--fps', '100']
 
 CASES = {
     'capture': ('ex01_capture_timestamps.py', SIM + ['--duration', '3', '--drop-every', '50']),
+    'capture_limited': ('ex01_capture_timestamps.py', ['--source', 'synthetic', '--fps', '50',
+                                                       '--report-fps', '210', '--duration', '3']),
     'chain': ('ex02_main_chain_module.py', SIM + ['--duration', '3']),
     'kinematics_offline': ('ex03_kinematics.py', ['--offline']),
     'kinematics': ('ex03_kinematics.py', SIM + ['--duration', '3']),
@@ -67,6 +69,12 @@ def test_capture_reports_camera_clock_and_drops(results):
     assert r['clock_sources'] == [0]                                  # CAMERA
     assert r['camera_drops'] > 0                                       # --drop-every 50
     assert r['interval_sd_capture_ms'] < r['interval_sd_arrival_ms']
+
+
+def test_capture_follows_the_measured_rate(results):
+    r = _get(results, 'capture_limited')
+    assert r['reported_fps'] == 210
+    assert abs(r['measured_fps'] - 50) < 2 and abs(r['fps_in_use'] - 50) < 2
 
 
 def test_main_chain_module_is_logged_and_timed(results):

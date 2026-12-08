@@ -4,6 +4,7 @@ Create and present sounds.
 
 import sys
 import os
+import queue
 import threading
 import sounddevice as sd
 import random
@@ -69,6 +70,40 @@ class SoundPlayer():
         self.device = sd.default.device[1]  # Use default device
         self.sounds = {}  # Maps integer IDs to Sound objects
         self.active_streams = {}  # Maps sound_id to active OutputStream objects
+        # play() hands the sound to this thread: sd.play() opens a new
+        # PortAudio stream (and closes the previous one) every time, which
+        # takes tens of ms; on the caller's thread (usually the GUI thread,
+        # e.g. a tick per point earned) that freezes the display.
+        self._requests = queue.SimpleQueue()
+        self._worker = None
+        self._worker_lock = threading.Lock()
+
+    def _submit(self, request):
+        with self._worker_lock:
+            if self._worker is None:
+                self._worker = threading.Thread(target=self._play_loop, daemon=True,
+                                                name='SoundPlayer')
+                self._worker.start()
+        self._requests.put(request)
+
+    def _play_loop(self):
+        while True:
+            request = self._requests.get()
+            # Only the newest request matters: an older sound would be cut off at once.
+            try:
+                while True:
+                    request = self._requests.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                if request is None:
+                    sd.stop()
+                else:
+                    probes.stamp('sound.play')
+                    sd.play(request.wave, request.srate, device=self.device)
+                    probes.stamp('sound.play_returned')
+            except Exception as e:
+                print(f"[SoundPlayer] playback failed: {e}")
 
     def set_sound(self, sound_id, sound):
         """
@@ -83,6 +118,9 @@ class SoundPlayer():
     def play(self, sound_id):
         """
         Play a sound by its integer ID (non-blocking, simple method).
+
+        Returns at once: the sound is started on the player's own thread.
+        A new sound stops the one playing (as with ``sounddevice.play``).
         
         Integer ID values:
             0: No action
@@ -100,15 +138,12 @@ class SoundPlayer():
             return  # 0 means no action
         
         if sound_id == -1:
-            self.stop()  # Stop all sounds
+            self._submit(None)  # Stop all sounds
             return
         
         if sound_id > 0:
             if sound_id in self.sounds:
-                sound = self.sounds[sound_id]
-                probes.stamp('sound.play')
-                sd.play(sound.wave, sound.srate, device=self.device)
-                probes.stamp('sound.play_returned')
+                self._submit(self.sounds[sound_id])
             else:
                 print(f"Warning: Sound ID {sound_id} not found")
         else:

@@ -591,9 +591,12 @@ Its `run()`:
 1. Starts the capture thread and waits (5 s) for the source to open.
 2. Starts the frame log, the tasks, the main chain, the process workers and the recorders.
 3. **Display loop.** At `display_fps` (default 60 Hz) it emits the newest main-chain frame
-   on `frame_processed` and the newest output of each task on `task_updated`. Frames in
-   between are not emitted, so the Qt queue cannot build up a backlog and nothing in the
-   pipeline waits for the GUI. Every frame is still processed and logged.
+   on `frame_processed` and the newest output of each task on `task_updated`, but only once
+   the GUI thread has taken the previous signal (`_DisplayAck`). Frames in between are not
+   emitted, so the Qt queue cannot build up a backlog: after the GUI thread was busy it gets
+   the newest frame, not the ones it missed. Nothing in the pipeline waits for the GUI, and
+   every frame is still processed and logged. It also follows the measured frame rate (see
+   *Frame rate* below).
 4. **Shutdown:** capture first, then the chain, then the tasks (which drain their queues),
    then workers and recorders, then the frame log, so queued frames are still processed and
    written.
@@ -726,6 +729,41 @@ with `devel/devel_e2e_latency.py`. Check a camera's timestamps with
 timestamps 4.765 ms (SD < 0.001 ms, range 4.761–4.769 ms); from host arrival times the same
 mean but SD 0.063 ms (range 4.53–5.09 ms); from `t_capture` SD 0.004 ms (small steps when the
 `ClockMapper` offset updates). Transfer delay above the minimum: mean 0.15 ms, max 0.40 ms.
+
+### Frame rate: reported and measured
+
+A camera does not always deliver the rate it was asked for. A FLIR camera accepts
+`AcquisitionFrameRate` = 210 but delivers at most about 1 / exposure time: 50 fps with a
+20 ms exposure (measured on the rig, 2026-12-08). Its `AcquisitionResultingFrameRate` says
+what it delivers; `AravisVideoSource.fps` / `PySpinVideoSource.fps` (ptparadigms) report
+that, `requested_fps` the set rate, and they print a warning when the two differ.
+
+The framework does not rely on the source either. The capture worker measures the rate
+from the capture times (`CaptureWorker.measured_fps`, `FrameRateMeter`: camera frame-counter
+steps per second, so drops do not lower it). About a second after the start,
+`VideoThread.fps` switches from the reported to the measured rate; the main chain's time
+budget, the recording frame rate and `Kinematics(dt_mode='nominal')` use it.
+`VideoThread.reported_fps` keeps the reported value, and if they differ by more than 3 %
+a warning is printed and `fps_measured(measured, reported)` is emitted.
+`SimulatedCamera(fps=50, reported_fps=210)` reproduces the FLIR case; example 1 shows it
+(`--fps 50 --report-fps 210`).
+
+### Keep the GUI thread free
+
+The display and plots are fed from the GUI thread, so anything slow there shows up as a
+frozen or lagging video, even though the pipeline itself keeps up. Two calls used to block
+it when a session started, and now return at once:
+
+- `start_recording()` used to test the encoder (an ffmpeg run of about 0.4 s); the test is
+  now done in the background when the recorder is created, and the file is opened on the
+  record thread.
+- `SoundPlayer.play()` (also the fallback when the streaming player cannot open the sound
+  card) opened a PortAudio stream on the caller's thread for every sound, tens of ms each,
+  e.g. one per point earned. It now plays on its own thread. Prefer the streaming player
+  (`create_player(backend='stream')`), which never opens a stream per sound.
+
+In a paradigm, keep work in `frame_processed` / `task_updated` slots short; anything that
+can wait belongs on another thread.
 
 ### Drop counters
 

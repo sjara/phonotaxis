@@ -29,6 +29,34 @@ RECORDING_FPS = 60  # Desired FPS for the output video. Can be adjusted or deriv
 DEFAULT_BLACK_THRESHOLD = 128  # Trigger sound when average pixel intensity is less than this
 DEFAULT_MINIMUM_AREA = 4000  # Minimum area of the largest contour to consider it significant
 
+class _DisplayAck(QObject):
+    """Lives in the GUI thread; records that a display signal was delivered.
+
+    ``VideoThread`` emits the next ``frame_processed`` / ``task_updated`` only
+    after the previous one has reached the GUI thread (or after
+    ``timeout_s``, in case no event loop runs), so a busy GUI thread never
+    finds a queue of stale frames when it comes back.
+    """
+    def __init__(self, timeout_s=1.0):
+        super().__init__()
+        self.timeout_s = timeout_s
+        self._sent = {}         # kind -> perf_counter of its pending signal
+
+    def ready(self, kind):
+        """True if a ``kind`` signal ('frame', or a task name) may be emitted now."""
+        t = self._sent.get(kind)
+        return t is None or time.perf_counter() - t >= self.timeout_s
+
+    def sent(self, kind):
+        self._sent[kind] = time.perf_counter()
+
+    def frame_taken(self, *args):
+        self._sent['frame'] = None
+
+    def task_taken(self, name, *args):
+        self._sent[('task', name)] = None
+
+
 class VideoThread(QThread):
     """
     Qt coordinator of the video pipeline for one camera.
@@ -36,8 +64,18 @@ class VideoThread(QThread):
     It owns the capture worker, the ``MainChain`` (tracker inline, on its own
     thread), the recorder, the frame log, optional extra ``ProcessWorker``s,
     and a throttled display: at ``display_fps`` (default 60 Hz) it emits the
-    newest processed frame on ``frame_processed``.  The display can never build
-    up a backlog in the Qt queue, and the pipeline never waits for the GUI.
+    newest processed frame on ``frame_processed``, but only once the GUI
+    thread has taken the previous one.  So the display never builds up a
+    backlog in the Qt queue: after the GUI thread was busy it shows the newest
+    frame, not the ones it missed.  The pipeline never waits for the GUI.
+
+    ``fps`` is the frame rate the camera actually delivers: the rate the
+    source reports at first, then the measured rate (from capture times) once
+    it is known, about a second after the start.  A camera can deliver less
+    than it was asked for (a FLIR camera limited by its exposure time still
+    reports the requested rate); then ``fps_measured`` is emitted and a
+    warning printed.  The main chain's time budget and the recording frame
+    rate follow ``fps``.
 
     Every processed frame is logged in ``frame_log`` (ids, clocks, step times,
     tracker output), which ``append_to_file`` saves.
@@ -58,8 +96,13 @@ class VideoThread(QThread):
             the GUI thread, one signal per event).
         task_updated (str, object): task name and its newest ``TaskOutput``,
             at most ``display_fps`` times per second (for plots and displays).
+        fps_measured (float, float): measured and reported frame rate, emitted
+            when the measured rate differs from the reported one by more than
+            ``FPS_MISMATCH``.
     """
+    FPS_MISMATCH = 0.03
     camera_error_signal = pyqtSignal(str)
+    fps_measured = pyqtSignal(float, float)
     frame_processed = pyqtSignal(float, np.ndarray, tuple, object) # Emits timestamp, frame, points, and contour
     event_emitted = pyqtSignal(object)
     task_updated = pyqtSignal(str, object)
@@ -90,6 +133,13 @@ class VideoThread(QThread):
         self.display_fps = display_fps
         self._run_flag = True
         self.fps = None
+        self.reported_fps = None
+        self._fps_warned = False
+        # Display hand-off: a signal is emitted only after the GUI thread has
+        # taken the previous one (see _DisplayAck).
+        self._display_ack = _DisplayAck()
+        self.frame_processed.connect(self._display_ack.frame_taken)
+        self.task_updated.connect(self._display_ack.task_taken)
         self._mode = mode
         self.tracking = tracking
         self.recording_status = False  # Whether video recording is active
@@ -412,8 +462,8 @@ class VideoThread(QThread):
                 os.makedirs(dir_path)
             self.recording_status = True
 
-            recording_fps = fps if fps is not None else getattr(self.capture_worker, 'fps', RECORDING_FPS)
-            if recording_fps <= 0:
+            recording_fps = fps if fps is not None else (self.fps or getattr(self.capture_worker, 'fps', 0))
+            if not recording_fps or recording_fps <= 0:
                 recording_fps = RECORDING_FPS
 
             self.record_worker.start_recording(self.filepath, recording_fps, encoder)
@@ -433,6 +483,9 @@ class VideoThread(QThread):
     # -- running -----------------------------------------------------------------
 
     def _emit(self, timestamp, frame, points, contour, frame_id):
+        if not self._display_ack.ready('frame'):
+            return
+        self._display_ack.sent('frame')
         probes.register_timestamp(timestamp, frame_id)
         probes.stamp('emit', frame_id)
         self.frame_processed.emit(timestamp, frame, points, contour)
@@ -442,6 +495,8 @@ class VideoThread(QThread):
         item = self.chain.last_packet.read()
         if item is None or item.seq == last_seq:
             return last_seq
+        if not self._display_ack.ready('frame'):
+            return last_seq             # the GUI has not taken the previous one
         packet = item.value
         out = packet.results.get(self.tracker_module.name)
         if out is not None and out.get('frame') is not None and isinstance(out.get('points'), (tuple, list)):
@@ -465,9 +520,25 @@ class VideoThread(QThread):
     def _emit_tasks(self):
         for name, t in self.tasks.items():
             item = t['conn'].value.read()
-            if item is not None and item.seq != t['last_seq']:
+            if item is not None and item.seq != t['last_seq'] and self._display_ack.ready(('task', name)):
                 t['last_seq'] = item.seq
+                self._display_ack.sent(('task', name))
                 self.task_updated.emit(name, item.value)
+
+    def _update_fps(self):
+        """Follow the measured frame rate (see the class docstring)."""
+        measured = getattr(self.capture_worker, 'measured_fps', 0.0)
+        if not measured or (self.fps and abs(measured - self.fps) <= 0.01 * self.fps):
+            return
+        self.fps = measured
+        self.chain.fps = measured
+        reported = self.reported_fps or 0.0
+        if not self._fps_warned and abs(measured - reported) > self.FPS_MISMATCH * max(reported, 1e-9):
+            self._fps_warned = True
+            print(f"[VideoThread] WARNING: the camera delivers {measured:.1f} fps but reports "
+                  f"{reported:.1f} fps (the requested rate?).  Using {measured:.1f} fps.  "
+                  f"Check the exposure time and the camera's frame-rate limits.")
+            self.fps_measured.emit(measured, reported)
 
     def _pipeline_idle(self) -> bool:
         return (self.chain.idle
@@ -488,7 +559,7 @@ class VideoThread(QThread):
             self._run_flag = False
             return
 
-        self.fps = self.capture_worker.fps
+        self.fps = self.reported_fps = self.capture_worker.fps
         self.chain.fps = self.fps
         self.frame_log.start()
         for t in self.tasks.values():
@@ -520,6 +591,7 @@ class VideoThread(QThread):
             last_seq = self._emit_newest(last_seq)
             self._emit_workers()
             self._emit_tasks()
+            self._update_fps()
             if self.chain.error is not None:
                 self.camera_error_signal.emit(f"Main chain stopped: {self.chain.error}")
                 break

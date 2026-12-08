@@ -118,6 +118,33 @@ class _CameraDropCounter:
         self._last = camera_frame_id
 
 
+class FrameRateMeter:
+    """The frame rate the camera actually delivers, from capture times.
+
+    Counts frames by the camera's frame counter when it has one (so frames
+    dropped on the way do not lower the rate) and by received frames
+    otherwise, over windows of about ``window_s`` of capture time.
+    ``fps`` is 0.0 until the first window is complete.
+    """
+    def __init__(self, window_s: float = 1.0):
+        self.window_ns = int(window_s * 1e9)
+        self.fps: float = 0.0
+        self._t0 = None
+        self._n0 = 0
+        self._n = 0
+
+    def update(self, t_capture_ns: int, camera_frame_id: Optional[int] = None):
+        n = camera_frame_id if camera_frame_id is not None else self._n
+        self._n += 1
+        if self._t0 is None or n < self._n0:          # start (or counter reset)
+            self._t0, self._n0 = t_capture_ns, n
+            return
+        dt = t_capture_ns - self._t0
+        if dt >= self.window_ns:
+            self.fps = (n - self._n0) * 1e9 / dt
+            self._t0, self._n0 = t_capture_ns, n
+
+
 class CaptureWorker:
     """Reads frames from a VideoSource, publishes to ResultBus.
 
@@ -127,6 +154,11 @@ class CaptureWorker:
     camera's hardware timestamp when the source provides a valid one
     (``CaptureClock.CAMERA``) and the host arrival time otherwise
     (``CaptureClock.HOST``).
+
+    ``fps`` is the rate the source reports when it opens (often the rate that
+    was *requested*: a FLIR camera reports 210 even when its exposure time
+    limits it to 50).  ``measured_fps`` is the rate actually delivered,
+    from the capture times (``FrameRateMeter``); 0.0 for the first second.
 
     Args:
         host_offset_ms: Latency subtracted from the arrival time for HOST
@@ -147,7 +179,8 @@ class CaptureWorker:
             host_offset_ns=None if host_offset_ms is None else int(host_offset_ms * 1e6),
             name=name)
         self.camera_drops = _CameraDropCounter()
-        
+        self.rate = FrameRateMeter()
+
         # Properties cached during run()
         self.fps: float = 0.0
         self.frame_width: int = 0
@@ -183,6 +216,7 @@ class CaptureWorker:
                     self.camera_drops.update(info.camera_frame_id)
                     t_capture, source = self.clock.stamp(
                         info.t_arrival_ns, info.hw_timestamp_ns, expect_hw)
+                    self.rate.update(t_capture, info.camera_frame_id)
                     gray = self._ensure_grayscale(info.image)
 
                     result = WorkerResult(timestamp, {'frame': gray}, self.name,
@@ -193,6 +227,10 @@ class CaptureWorker:
                     time.sleep(0.001)
         finally:
             self.video_source.release()
+
+    @property
+    def measured_fps(self) -> float:
+        return self.rate.fps
 
     def stop(self):
         self.running = False
@@ -232,6 +270,11 @@ class FileCaptureWorker:
 
     @property
     def file_fps(self) -> float:
+        return self.fps
+
+    @property
+    def measured_fps(self) -> float:
+        """A file's frame rate is what its header says."""
         return self.fps
 
     @file_fps.setter
@@ -619,6 +662,17 @@ def resolve_encoder(encoder: str) -> str:
     return encoder
 
 
+def prewarm_encoder(encoder: str = 'h264_nvenc') -> None:
+    """Test *encoder* (and the fallback) on a background thread, so that
+    ``encoder_available`` answers from its cache later.  The test runs ffmpeg
+    for about half a second; this keeps it off the GUI and record threads."""
+    with _encoder_cache_lock:
+        if encoder in _encoder_cache:
+            return
+    threading.Thread(target=resolve_encoder, args=(encoder,), daemon=True,
+                     name='encoder-probe').start()
+
+
 class _RecordingSession:
     """One requested output file, bounded by capture timestamps [t_start, t_stop]."""
     __slots__ = ('filepath', 'fps', 'encoder', 't_start', 't_stop', 'failed',
@@ -804,6 +858,7 @@ class RecordWorker:
         self._subscription_queue = bus.subscribe(subscribe_to, maxsize=queue_size)
         self._thread_started = False
         self._thread_ident = None
+        prewarm_encoder(self.encoder)
 
     @property
     def recording(self) -> bool:
@@ -812,6 +867,12 @@ class RecordWorker:
         return s is not None and s.t_stop is None
 
     def initialize_writer(self, filepath, fps, frame_size, encoder='h264_nvenc'):
+        # Checked here, on the record thread, not in start_recording(): the
+        # check can run ffmpeg (~0.5 s), which would freeze the GUI thread.
+        encoder = resolve_encoder(encoder)
+        self.encoder = encoder
+        if self._current is not None:
+            self._current.encoder = encoder
         self._frame_size = frame_size
         width, height = frame_size
         
@@ -868,8 +929,11 @@ class RecordWorker:
                 pass
 
     def start_recording(self, filepath, fps, encoder='h264_nvenc'):
-        """Request a new output file starting now (closes any file in progress)."""
-        encoder = resolve_encoder(encoder)
+        """Request a new output file starting now (closes any file in progress).
+
+        Returns at once (safe to call from the GUI thread): the file is opened,
+        and the encoder checked, on the record thread when its first frame
+        arrives."""
         now = time.time()
         session = _RecordingSession(filepath, fps, encoder, now)
         with self._session_lock:

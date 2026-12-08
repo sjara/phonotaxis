@@ -16,7 +16,9 @@ instead: no hardware timestamp, no frame counter, and arrival jitter.
 If the reader falls more than two frames behind, frames are skipped, as a
 camera's buffer would overflow; the frame counter then has a gap, which
 ``VideoThread.drop_counts()['camera']`` reports.  ``drop_every=N`` skips one
-frame in every N on purpose.
+frame in every N on purpose.  ``reported_fps`` makes the camera report a
+rate it does not deliver, like a FLIR camera whose exposure time limits it
+below the requested rate.
 
 Motion (``motion``):
 
@@ -68,6 +70,9 @@ class SimulatedCamera(VideoSource):
         drift_ppm: camera clock rate error.
         drop_every: skip one frame in every N (0: never).
         seed: random seed for the transfer delays.
+        reported_fps: what ``fps`` reports, if not the rate delivered (e.g.
+            ``SimulatedCamera(fps=66, reported_fps=200)``: asked for 200,
+            limited to 66 by the exposure time).
     """
 
     def __init__(self, fps: float = 210.0, size: Tuple[int, int] = (640, 480),
@@ -75,13 +80,15 @@ class SimulatedCamera(VideoSource):
                  blob_axes: Tuple[int, int] = (50, 28), background: int = 200,
                  blob_level: int = 30, clock: str = 'camera',
                  transfer_ms: Tuple[float, float] = (0.1, 0.4), drift_ppm: float = 20.0,
-                 drop_every: int = 0, seed: Optional[int] = None):
+                 drop_every: int = 0, seed: Optional[int] = None,
+                 reported_fps: Optional[float] = None):
         super().__init__()
         if motion not in MOTIONS:
             raise ValueError(f"motion must be one of {MOTIONS}")
         if clock not in ('camera', 'host'):
             raise ValueError("clock must be 'camera' or 'host'")
         self._fps = float(fps)
+        self.reported_fps = reported_fps
         self.width, self.height = int(size[0]), int(size[1])
         self.motion = motion
         self.period_s = float(period_s)
@@ -124,7 +131,7 @@ class SimulatedCamera(VideoSource):
 
     @property
     def fps(self) -> float:
-        return self._fps
+        return self._fps if self.reported_fps is None else float(self.reported_fps)
 
     def set_fps(self, fps: float) -> bool:
         self._fps = float(fps)

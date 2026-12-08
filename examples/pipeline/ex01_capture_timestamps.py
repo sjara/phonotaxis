@@ -18,13 +18,19 @@ What to look for (status panel, updated every second):
   * drops: 'camera' counts gaps in the camera's frame counter; try
     --drop-every 50 with a simulated camera (with 'synthetic-host' the same
     drops are invisible: a webcam has no frame counter).  Intervals are per
-    camera frame, so drops do not inflate them.
+    camera frame, so drops do not inflate them;
+  * frame rate: 'reported' is what the camera said when it opened, 'measured'
+    what it delivers (from the capture times), and VideoThread.fps, which the
+    pipeline uses (time budget, recording rate), follows the measured rate.
+    A FLIR camera asked for 210 fps with a 20 ms exposure delivers 50; try
+    --fps 50 --report-fps 210 with a simulated camera: a warning is logged.
 
 Try:
     python ex01_capture_timestamps.py --source synthetic --fps 210
     python ex01_capture_timestamps.py --source synthetic-host
     python ex01_capture_timestamps.py --source cv2:0
     python ex01_capture_timestamps.py --source aravis:0 --fps 210
+    python ex01_capture_timestamps.py --source synthetic --fps 50 --report-fps 210
 """
 
 import numpy as np
@@ -55,10 +61,15 @@ class CaptureExample(common.ExampleWindow):
         vt = common.make_video_thread(args, tracking=False)
         if args.drop_every and hasattr(vt.video_source, 'drop_every'):
             vt.video_source.drop_every = args.drop_every
+        if args.report_fps and hasattr(vt.video_source, 'reported_fps'):
+            vt.video_source.reported_fps = args.report_fps
         super().__init__('Example 1: capture, frame IDs and capture time', args, vt,
                          intro='Input: camera.  Output: frame_id, t_capture_ns, '
                                't_capture_source per frame, and drop counters.')
         self._last_n = 0
+        vt.fps_measured.connect(lambda measured, reported: self.log(
+            f'WARNING: the camera delivers {measured:.1f} fps but reported {reported:.1f}; '
+            f'the pipeline now uses {measured:.1f}'))
         self.every(1000, self.update_stats)
         self.start()
 
@@ -79,6 +90,8 @@ class CaptureExample(common.ExampleWindow):
         text = (f'frames so far      {n}\n'
                 f'last frame_id      {fid[-1]}\n'
                 f'rate (last second) {len(tc) / span_s if span_s > 0 else 0:7.1f} fps\n'
+                f'fps reported {self.video_thread.reported_fps or 0:.1f}   measured '
+                f'{self.video_thread.capture_worker.measured_fps:.1f}   in use {self.video_thread.fps or 0:.1f}\n'
                 f'clock source       {", ".join(names.values())}\n\n'
                 f'frame interval (ms)      mean     SD      min     max\n'
                 f'  from t_capture      {tc.mean():7.3f} {tc.std():7.4f} {tc.min():7.3f} {tc.max():7.3f}\n'
@@ -99,12 +112,18 @@ class CaptureExample(common.ExampleWindow):
                       interval_sd_capture_ms=float(tc.std()) if len(tc) else None,
                       interval_sd_arrival_ms=float(ta.std()) if len(ta) else None,
                       clock_sources=sorted(int(c) for c in np.unique(src)),
-                      camera_drops=d['camera'], chain_skipped=d['main_chain'])
+                      camera_drops=d['camera'], chain_skipped=d['main_chain'],
+                      reported_fps=self.video_thread.reported_fps,
+                      measured_fps=self.video_thread.capture_worker.measured_fps,
+                      fps_in_use=self.video_thread.fps)
 
 
 if __name__ == '__main__':
     p = common.parser(__doc__)
     p.add_argument('--drop-every', type=int, default=0,
                    help='simulated cameras: skip one frame in every N (shows the camera drop counter)')
+    p.add_argument('--report-fps', type=float, default=None,
+                   help='simulated cameras: report this rate while delivering --fps '
+                        '(like a FLIR camera limited by its exposure time)')
     args = p.parse_args()
     common.run(lambda: CaptureExample(args))

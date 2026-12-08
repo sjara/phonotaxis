@@ -84,10 +84,12 @@ def test_unusable_encoder_still_produces_a_file(tmp_path):
     t = threading.Thread(target=rec.run, daemon=True)
     t.start()
     out = str(tmp_path / 'fallback.mp4')
+    t0 = time.perf_counter()
     rec.start_recording(out, 30, encoder='definitely_not_an_encoder')
-    assert rec.encoder == 'libx264'
+    assert time.perf_counter() - t0 < 0.05            # no ffmpeg run in the caller's thread
     _publish(bus, 4)
     rec.stop_recording()
     rec.stop()
     t.join(timeout=5.0)
+    assert rec.encoder == 'libx264'                    # resolved on the record thread
     assert os.path.exists(out) and _frame_count(out) == 4

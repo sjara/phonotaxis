@@ -6,7 +6,7 @@ each other in order, but each runs on its own.
 
 | # | Example | Module | Input → output |
 |---|---|---|---|
-| 1 | `ex01_capture_timestamps.py` | capture worker + `VideoSource` | camera → frames with `frame_id`, `t_capture_ns`, clock source; drop counters |
+| 1 | `ex01_capture_timestamps.py` | capture worker + `VideoSource` | camera → frames with `frame_id`, `t_capture_ns`, clock source; drop counters; reported vs measured frame rate |
 | 2 | `ex02_main_chain_module.py` | `MainChain`, writing a `Module` | `FramePacket` → module output, logged and timed per frame; time budget |
 | 3 | `ex03_kinematics.py` | `Kinematics` | centroid + capture time → `Observation` (velocity, heading, ...). `--offline`: no video |
 | 4 | `ex04_zone_events.py` | `ZoneDetector` | `Observation` → `{zone}in` / `{zone}out` events, dwell time |
