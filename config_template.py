@@ -31,10 +31,15 @@ ARDUINO_PORT = '/dev/ttyACM0' # COM4
 ARDUINO_SAMPLING_INTERVAL = 10  # in milliseconds
 ARDUINO_INPUTS_INVERTED = True  # Set to True if using pull-up resistors
 
-# Input pins need to be defined in order from 0 to N-1
+# Type of the Arduino input pins: 'analog' (A0, A1, ...) or 'digital' (D2, D3, ...).
+# Analog values range 0.0-1.0; digital values are True/False.
+INPUT_PIN_TYPE = 'analog'
+
+# Input pins (name -> pin number), in any order. Pin numbers refer to the
+# analog or digital pins, according to INPUT_PIN_TYPE.
 INPUT_PINS = {
-    'L': 0,  # Analog pin A0
-    'R': 1,  # Analog pin A1
+    'L': 0,  # Pin A0 (if INPUT_PIN_TYPE = 'analog')
+    'R': 1,  # Pin A1 (if INPUT_PIN_TYPE = 'analog')
 }
 
 # Output pins can be defined in any order

@@ -9,6 +9,13 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QFont
 
 
+def _input_pin_label(pin_num):
+    """Return the board label of an input pin, e.g. 'A0' (analog) or 'D53' (digital)."""
+    # Imported here, like config elsewhere in this module, to defer loading config
+    from phonotaxis.arduinomodule import input_pin_label
+    return input_pin_label(pin_num)
+
+
 # Define styles for Arduino control widget
 OUTPUT_BUTTON_STYLE_LOW = """
     QPushButton {
@@ -83,8 +90,8 @@ class ArduinoControlWidget(QWidget):
     
     Features:
     - One button per digital output to toggle HIGH/LOW
-    - Real-time analog input value display
-    - Threshold setting for each analog input
+    - Real-time input value display (analog or digital, per config.INPUT_PIN_TYPE)
+    - Threshold setting for each input
     - Visual indicator (color rectangle) showing threshold state
     
     The widget connects to an ArduinoThread instance and uses its signals to update
@@ -278,7 +285,8 @@ class ArduinoControlWidget(QWidget):
         self.controls_layout.addWidget(output_header, 0, 4)
         
         # Get inputs and outputs from config
-        n_inputs = len(config.INPUT_PINS)
+        input_items = list(config.INPUT_PINS.items())
+        n_inputs = len(input_items)
         output_items = list(config.OUTPUT_PINS.items())
         
         # Create rows - one per input, paired with corresponding output
@@ -289,17 +297,10 @@ class ArduinoControlWidget(QWidget):
             
             # --- INPUT COLUMN ---
             if ind < n_inputs:
-                pin_num = ind
-                
-                # Find pin name
-                pin_name = None
-                for name, num in config.INPUT_PINS.items():
-                    if num == pin_num:
-                        pin_name = name
-                        break
+                pin_name, pin_num = input_items[ind]
                 
                 # Input indicator label (replaces separate pin label and status indicator)
-                indicator_label = QLabel(f"{pin_name} (A{pin_num})" if pin_name else f"A{pin_num}")
+                indicator_label = QLabel(f"{pin_name} ({_input_pin_label(pin_num)})")
                 indicator_label.setStyleSheet(INPUT_INDICATOR_STYLE_BELOW)
                 indicator_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.controls_layout.addWidget(indicator_label, row, 0)
@@ -387,7 +388,7 @@ class ArduinoControlWidget(QWidget):
             self.status_label.setText(f"Error toggling {output_name}: {str(e)}")
     
     def _set_threshold(self, pin_num: int, threshold: float):
-        """Set the threshold for an analog input."""
+        """Set the threshold for an input."""
         # Always update local threshold value
         self.input_thresholds[pin_num] = threshold
         
@@ -402,7 +403,7 @@ class ArduinoControlWidget(QWidget):
         try:
             self.arduino_thread.set_threshold(pin_num, threshold)
         except Exception as e:
-            self.status_label.setText(f"Error setting threshold for A{pin_num}: {str(e)}")
+            self.status_label.setText(f"Error setting threshold for {_input_pin_label(pin_num)}: {str(e)}")
     
     def _toggle_monitoring(self):
         """Toggle input monitoring on/off."""
@@ -477,4 +478,4 @@ class ArduinoControlWidget(QWidget):
             return
         
         edge_type = "rising" if is_rising else "falling"
-        self.status_label.setText(f"A{pin_num}: {edge_type} edge at {value:.3f}")
+        self.status_label.setText(f"{_input_pin_label(pin_num)}: {edge_type} edge at {value:.3f}")

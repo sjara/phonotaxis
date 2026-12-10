@@ -1,9 +1,14 @@
 """
 Interface for Arduino.
 
-This module enables collecting analog signals from an Arduino Mega 2560
+This module enables collecting input signals from an Arduino Mega 2560
 which has the standard firmata loaded into it and provides Qt signals
-when analog inputs cross configurable thresholds.
+when inputs cross configurable thresholds.
+
+Inputs are defined in config.INPUT_PINS (name -> pin number) and can be either
+analog or digital pins, as set by config.INPUT_PIN_TYPE ('analog' or 'digital').
+Analog values are in the range 0.0-1.0; digital values are reported as
+True/False, so any threshold between 0 and 1 detects their transitions.
 
 It uses the pyfirmata2 package. Note that reading via polling is not supported by this library.
 
@@ -24,17 +29,40 @@ from phonotaxis import config
 
 PREFIX = " Arduino:"
 
+INPUT_PIN_TYPES = ('analog', 'digital')
+
+
+def input_pin_type():
+    """
+    Return the type of the Arduino input pins, from config.INPUT_PIN_TYPE.
+
+    Defaults to 'analog' if the config does not define it.
+
+    Raises:
+        ValueError: If config.INPUT_PIN_TYPE is not 'analog' or 'digital'.
+    """
+    pin_type = getattr(config, 'INPUT_PIN_TYPE', 'analog')
+    if pin_type not in INPUT_PIN_TYPES:
+        raise ValueError(f"config.INPUT_PIN_TYPE must be one of {INPUT_PIN_TYPES}, "
+                         f"not {pin_type!r}")
+    return pin_type
+
+
+def input_pin_label(pin_number):
+    """Return the board label of an input pin, e.g. 'A0' (analog) or 'D53' (digital)."""
+    prefix = 'A' if input_pin_type() == 'analog' else 'D'
+    return f"{prefix}{pin_number}"
+
+
 class ArduinoThread(QThread):
     """
-    A QThread subclass for handling Arduino analog input monitoring in a separate thread.
+    A QThread subclass for handling Arduino input monitoring in a separate thread.
     This prevents the GUI from freezing during Arduino operations.
 
     Signals:
         arduino_error_signal (str): Emitted when there is an error with the Arduino connection.
-        threshold_crossed_signal (int, float, bool): Emitted when an analog input crosses a threshold.
+        threshold_crossed_signal (int, float, bool): Emitted when an input crosses a threshold.
                                                      Parameters: (pin_number, value, is_rising_edge)
-        analog_value_signal (int, float): Emitted with current analog values for all monitored pins.
-                                         Parameters: (pin_number, value)
     """
     arduino_ready = pyqtSignal()
     arduino_error = pyqtSignal(str)
@@ -45,7 +73,8 @@ class ArduinoThread(QThread):
         """
         Args:
             port (str): Arduino serial port. If None, uses config.ARDUINO_PORT.
-            n_inputs (int): Number of analog inputs to monitor. If None, uses len(config.INPUT_PINS).
+            n_inputs (int): Deprecated and ignored: the inputs monitored are those in
+                            config.INPUT_PINS. Kept for backwards compatibility.
             thresholds (dict): Dictionary mapping pin numbers to threshold values.
                              Example: {0: 0.5, 1: 0.3} sets thresholds for pins A0 and A1.
                              If None, no thresholds are set (only raw values are emitted).
@@ -53,12 +82,12 @@ class ArduinoThread(QThread):
         """
         super().__init__()
         self.port = port or config.ARDUINO_PORT
-        self.n_inputs = n_inputs or len(config.INPUT_PINS)
+        self.n_inputs = len(config.INPUT_PINS)
         self.thresholds = thresholds or {}
         self.debug = debug
         self._run_flag = True
         self.board = None
-        self.analog_pins = []
+        self.input_pins = {}
         self.digital_output_pins = {}  # Store digital output pin objects by name
         self.previous_values = {}
         self.previous_states = {}  # Track whether each pin is above/below threshold
@@ -66,7 +95,7 @@ class ArduinoThread(QThread):
 
     def connect_arduino(self):
         """
-        Establish connection to Arduino and set up analog pins.
+        Establish connection to Arduino and set up input and output pins.
         
         Returns:
             bool: True if connection successful, False otherwise.
@@ -78,12 +107,13 @@ class ArduinoThread(QThread):
             self.board = Arduino(self.port)
             self.board.samplingOn(config.ARDUINO_SAMPLING_INTERVAL)  # in ms
             
-            # Set up analog pins
-            for pin_num in range(self.n_inputs):
-                pin = self.board.get_pin(f'a:{pin_num}:i')
+            # Set up input pins ('a:N:i' for analog, 'd:N:i' for digital)
+            pin_type_code = input_pin_type()[0]
+            for pin_name, pin_num in config.INPUT_PINS.items():
+                pin = self.board.get_pin(f'{pin_type_code}:{pin_num}:i')
                 pin.enable_reporting()
                 pin.register_callback(self._create_callback(pin_num))
-                self.analog_pins.append(pin)
+                self.input_pins[pin_name] = pin
                 self.previous_values[pin_num] = 0.0
                 
                 # Initialize threshold state tracking
@@ -91,7 +121,7 @@ class ArduinoThread(QThread):
                     self.previous_states[pin_num] = False
                 
                 if self.debug:
-                    print(f"{PREFIX} Set up analog pin A{pin_num}")
+                    print(f"{PREFIX} Set up input pin {input_pin_label(pin_num)} ({pin_name})")
 
             # Set up digital output pins
             for pin_name, pin_num in config.OUTPUT_PINS.items():
@@ -105,7 +135,7 @@ class ArduinoThread(QThread):
             
             self.arduino_ready.emit()
             if self.debug:
-                print(f"{PREFIX} Connected successfully. Monitoring {self.n_inputs} analog inputs.")
+                print(f"{PREFIX} Connected successfully. Monitoring {self.n_inputs} {input_pin_type()} inputs.")
             
             return True
             
@@ -121,7 +151,7 @@ class ArduinoThread(QThread):
         Create a callback function for a specific pin.
         
         Args:
-            pin_number (int): The analog pin number (0-based).
+            pin_number (int): The input pin number, as in config.INPUT_PINS.
             
         Returns:
             function: Callback function for the pin.
@@ -144,13 +174,14 @@ class ArduinoThread(QThread):
                             
                             if self.debug:
                                 edge_type = "rising" if is_rising_edge else "falling"
-                                print(f"{PREFIX} Pin A{pin_number}: {edge_type} edge detected (value: {value:.3f}, threshold: {threshold:.3f})")
+                                print(f"{PREFIX} Pin {input_pin_label(pin_number)}: {edge_type} edge detected (value: {value:.3f}, threshold: {threshold:.3f})")
                         
                         self.previous_states[pin_number] = current_state
 
                     # -- Debug level 2 --
-                    if self.debug == 2 and pin_number == 0:  # Only print for pin 0 to avoid spam
-                        print(f"{PREFIX} A{pin_number}: {value:.3f}")
+                    # Only print for the first input pin to avoid spam
+                    if self.debug == 2 and pin_number == next(iter(config.INPUT_PINS.values())):
+                        print(f"{PREFIX} {input_pin_label(pin_number)}: {value:.3f}")
         
         return callback
 
@@ -159,7 +190,7 @@ class ArduinoThread(QThread):
         Set or update the threshold for a specific pin.
         
         Args:
-            pin_number (int): The analog pin number (0-based).
+            pin_number (int): The input pin number, as in config.INPUT_PINS.
             threshold_value (float): The threshold value (0.0 to 1.0).
         """
         with self._lock:
@@ -170,14 +201,14 @@ class ArduinoThread(QThread):
                 self.previous_states[pin_number] = current_value >= threshold_value
             
             if self.debug:
-                print(f"{PREFIX} Set threshold for pin A{pin_number}: {threshold_value}")
+                print(f"{PREFIX} Set threshold for pin {input_pin_label(pin_number)}: {threshold_value}")
 
     def remove_threshold(self, pin_number):
         """
         Remove the threshold for a specific pin.
         
         Args:
-            pin_number (int): The analog pin number (0-based).
+            pin_number (int): The input pin number, as in config.INPUT_PINS.
         """
         with self._lock:
             if pin_number in self.thresholds:
@@ -186,11 +217,11 @@ class ArduinoThread(QThread):
                 del self.previous_states[pin_number]
             
             if self.debug:
-                print(f"{PREFIX} Removed threshold for pin A{pin_number}")
+                print(f"{PREFIX} Removed threshold for pin {input_pin_label(pin_number)}")
 
     def get_current_values(self):
         """
-        Get the current analog values for all pins.
+        Get the current values for all input pins.
         
         Returns:
             dict: Dictionary mapping pin numbers to current values.
@@ -373,11 +404,9 @@ class ArduinoInterface(QThread):
         # Create Arduino thread
         port = port or config.ARDUINO_PORT
         sampling_interval = sampling_interval or config.ARDUINO_SAMPLING_INTERVAL
-        n_inputs = max(config.INPUT_PINS.values()) + 1 if config.INPUT_PINS else 0
-        
+
         self.arduino_thread = ArduinoThread(
             port=port,
-            n_inputs=n_inputs,
             thresholds=pin_thresholds,
             debug=debug
         )
@@ -502,7 +531,7 @@ class ArduinoInterface(QThread):
     
     def get_current_values(self) -> Dict[str, float]:
         """
-        Get current analog values for all inputs.
+        Get current values for all inputs.
         
         Returns:
             Dictionary mapping input names to current values (0.0 to 1.0)
@@ -544,8 +573,8 @@ class ArduinoInterface(QThread):
         Translates Arduino pin events to state machine events.
         
         Args:
-            pin_number: Arduino analog pin number
-            value: Current analog value
+            pin_number: Arduino input pin number
+            value: Current input value
             is_rising_edge: True for rising edge, False for falling edge
         """
         if not self.state_machine or not self.state_machine.is_active:

@@ -3,8 +3,9 @@
 Test script for Arduino threshold detection with Qt signals and real-time plotting.
 
 This script demonstrates how to use the ArduinoThread class to monitor
-analog inputs and receive Qt signals when thresholds are crossed.
-It also displays real-time plots of the analog signals with threshold lines.
+the inputs in config.INPUT_PINS (analog or digital, per config.INPUT_PIN_TYPE)
+and receive Qt signals when thresholds are crossed.
+It also displays real-time plots of the input signals with threshold lines.
 """
 
 import sys
@@ -18,18 +19,11 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from matplotlib.ticker import MultipleLocator
-from phonotaxis.arduinomodule import ArduinoThread
+from phonotaxis.arduinomodule import ArduinoThread, input_pin_label
 from phonotaxis import gui
-#from phonotaxis import config
+from phonotaxis import config
 
-DEFAULT_THRESHOLDS = {
-    0: 0.5,  # Pin A0
-    1: 0.5,  # Pin A1
-    2: 0.5,  # Pin A2
-    3: 0.5,  # Pin A3
-    4: 0.5,  # Pin A4
-    5: 0.5   # Pin A5
-}
+DEFAULT_THRESHOLD = 0.5
 
 class ArduinoTestWindow(QMainWindow):
     """
@@ -41,7 +35,7 @@ class ArduinoTestWindow(QMainWindow):
         #self.arduino_thread = None
         #self.arduino_thread = ArduinoThread(thresholds=self.thresholds, debug=False)
         self.setup_arduino()
-        self.n_inputs = self.arduino_thread.n_inputs  # Number of analog inputs to monitor
+        self.input_pins = list(config.INPUT_PINS.values())  # Pin numbers to monitor
 
         # Data storage for plotting
         self.max_data_points = 200  # Maximum number of points to keep in memory
@@ -61,8 +55,8 @@ class ArduinoTestWindow(QMainWindow):
     
     def setup_arduino(self):
         """Set up the Arduino thread with threshold configuration."""
-        # Configure thresholds for the first 3 pins
-        self.thresholds = DEFAULT_THRESHOLDS
+        # Same threshold for every input pin
+        self.thresholds = {pin: DEFAULT_THRESHOLD for pin in config.INPUT_PINS.values()}
         self.arduino_thread = ArduinoThread(thresholds=self.thresholds, debug=False)
 
         self.arduino_thread.arduino_ready.connect(self.on_arduino_ready)
@@ -96,9 +90,9 @@ class ArduinoTestWindow(QMainWindow):
         
         # Value displays for each pin
         self.value_labels = {}
-        for ind in range(self.n_inputs):
-            label = QLabel(f"A{ind}: ---")
-            self.value_labels[ind] = label
+        for pin in self.input_pins:
+            label = QLabel(f"{input_pin_label(pin)}: ---")
+            self.value_labels[pin] = label
             left_layout.addWidget(label)
         
         # Threshold event display
@@ -150,14 +144,14 @@ class ArduinoTestWindow(QMainWindow):
         slider_layout.addWidget(self.threshold_slider_label)
 
         # Value label under the slider label
-        self.threshold_value_label = QLabel(f"{self.thresholds[0]:.3f}")
+        self.threshold_value_label = QLabel(f"{DEFAULT_THRESHOLD:.3f}")
         self.threshold_value_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         slider_layout.addWidget(self.threshold_value_label)
 
         self.threshold_slider = QSlider(Qt.Orientation.Vertical, self)
         self.threshold_slider.setMinimum(0)
         self.threshold_slider.setMaximum(1000)
-        self.threshold_slider.setValue(int(self.thresholds[0] * 1000))
+        self.threshold_slider.setValue(int(DEFAULT_THRESHOLD * 1000))
         self.threshold_slider.setTickPosition(QSlider.TickPosition.TicksBothSides)
         self.threshold_slider.setTickInterval(100)
         self.threshold_slider.setSingleStep(1)
@@ -211,21 +205,21 @@ class ArduinoTestWindow(QMainWindow):
         self.lines = {}
         self.threshold_lines = {}
         
-        # We'll create plots for pins with thresholds (initially 3 pins: 0, 1, 2)
-        n_plots = self.n_inputs
-        for i in range(n_plots):
+        # One plot per input pin
+        n_plots = len(self.input_pins)
+        for i, pin in enumerate(self.input_pins):
             ax = self.figure.add_subplot(n_plots, 1, i + 1)
-            self.axes[i] = ax
+            self.axes[pin] = ax
             
             # Set subplot background to match application background
             #ax.set_facecolor(bg_color_hex)
             
             # Initialize empty line for data
-            line, = ax.plot([], [], 'b-', linewidth=1, label=f'A{i}')
-            self.lines[i] = line
+            line, = ax.plot([], [], 'b-', linewidth=1, label=input_pin_label(pin))
+            self.lines[pin] = line
             
             # Set up axes
-            ax.set_ylabel(f'A{i} Value')
+            ax.set_ylabel(f'{input_pin_label(pin)} Value')
             ax.set_ylim(-0.05, 1.05)
             ax.grid(True, alpha=0.3)
             
@@ -234,12 +228,12 @@ class ArduinoTestWindow(QMainWindow):
             #ax.legend(loc='upper right')
             
             # Initialize data buffer for this pin
-            self.data_buffers[i] = collections.deque(maxlen=self.max_data_points)
-            self.time_buffers[i] = collections.deque(maxlen=self.max_data_points)
+            self.data_buffers[pin] = collections.deque(maxlen=self.max_data_points)
+            self.time_buffers[pin] = collections.deque(maxlen=self.max_data_points)
         
         # Only show x-label on the bottom plot
         if n_plots > 0:
-            self.axes[n_plots - 1].set_xlabel('Time (seconds)')
+            self.axes[self.input_pins[-1]].set_xlabel('Time (seconds)')
         
         self.figure.tight_layout()
         self.canvas.draw()
@@ -282,7 +276,7 @@ class ArduinoTestWindow(QMainWindow):
             # Update value labels and store data for plotting
             for pin_number, value in current_values.items():
                 if pin_number in self.value_labels:
-                    self.value_labels[pin_number].setText(f"A{pin_number}: {value:.3f}")
+                    self.value_labels[pin_number].setText(f"{input_pin_label(pin_number)}: {value:.3f}")
                 
                 # Store data for plotting (only for pins we're plotting)
                 if pin_number in self.data_buffers:
@@ -349,7 +343,7 @@ class ArduinoTestWindow(QMainWindow):
         """Handle threshold crossing signals if plot timer is active"""
         if self.plot_timer.isActive():
             edge_type = "Rising" if is_rising_edge else "Falling"
-            message = f"Pin A{pin_number}: {edge_type} edge (value: {value:.3f})"
+            message = f"Pin {input_pin_label(pin_number)}: {edge_type} edge (value: {value:.3f})"
             self.threshold_label.setText(f"Event: {message}")
             #print(f"THRESHOLD CROSSED: {message}")
     
