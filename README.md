@@ -51,26 +51,17 @@ This section describes how to install only the packages using [uv](https://githu
    useful for development of this package.
 
 ## DOCUMENTATION
-* **What each module does:**
-    * Video pipeline modules (capture, main chain, kinematics, detectors, task logic, events to
-      the state machine, sound steering, recording, replay): the section "What each module does"
-      in [`examples/README.md`](examples/README.md) lists the inputs, the
-      processing and the outputs of each one, with what every output variable means.
-    * Every module and class in `phonotaxis/` also explains itself in its docstring.
-* **How to run the examples:**
-    * [`examples/README.md`](examples/README.md): an index of all examples, and how to run them,
-      including without a rig on a simulated camera (`--source mouse` or `synthetic`).
-    * `python <example>.py --help` shows what an example demonstrates, what to look for, and its
-      options.
-* **How to use each module (guides in `docs/`):**
-    * [`docs/paradigm_guide.md`](docs/paradigm_guide.md): how to structure a new paradigm end to end.
-      Start here when writing a task.
-    * [`docs/state_matrix_guide.md`](docs/state_matrix_guide.md): defining states, transitions, timers,
-      outputs and the events from video and Arduino inputs.
-    * [`docs/video_pipeline_guide.md`](docs/video_pipeline_guide.md): how camera frames become
-      events, control values and saved data, and how to add your own modules and task logic.
-    * [`docs/sound_engine_guide.md`](docs/sound_engine_guide.md): the streaming sound player,
-      triggered sounds and sound steered by the animal's position.
+Start at [`docs/README.md`](docs/README.md). It links to:
+* **Guides**: how to write a paradigm, define state matrices, and use the video pipeline and the
+  sound engine.
+* **Module pages** (`docs/modules/`): for each component, its inputs, what it does, its outputs,
+  its parameters and how to use it.
+* **The data reference** ([`docs/data_reference.md`](docs/data_reference.md)): what every
+  variable and saved column means.
+
+To run the examples, including without a rig on a simulated camera, see
+[`examples/README.md`](examples/README.md). `python <example>.py --help` shows what an example
+demonstrates and its options.
 
 ## TESTING
 To run the unit tests, make sure you have activated the phonotaxis environment and then run:

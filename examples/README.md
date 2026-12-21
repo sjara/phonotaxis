@@ -24,6 +24,11 @@ for. The key bindings are listed in the window.
 
 ### What each module does
 
+The full documentation of each module, with its parameters, usage and limits, is moving to
+the module pages in [`docs/modules/`](../docs/README.md#module-pages); module 1 is already
+there ([capture](../docs/modules/capture.md)). Variables are defined in the
+[data reference](../docs/data_reference.md).
+
 These sections describe each module in general, as any paradigm uses it, not only as the
 example uses it. Names such as `roi_brightness`, `Portin`, `fastin` or `distance` come from
 the examples and are given only as illustrations.
