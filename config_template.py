@@ -5,9 +5,10 @@ Configuration file for phonotaxis application in a specific rig.
 CAMERA_INDEX = 0
 
 # Video source of the pipeline examples and devel scripts (phonotaxis/sources.py):
-# 'mouse' or 'synthetic' (simulated camera, no rig needed), 'cv2:0' (webcam),
-# 'aravis:0' / 'pyspin:0' (FLIR camera), 'file:PATH', 'replay:PATH'.
-VIDEO_SOURCE = 'mouse'
+# 'cv2:0' (the system's default camera, e.g. a webcam), 'aravis:0' / 'pyspin:0'
+# (FLIR camera), 'mouse' or 'synthetic' (simulated camera, no camera needed),
+# 'file:PATH', 'replay:PATH'.
+VIDEO_SOURCE = 'cv2:0'
 
 # Fixed delay from exposure to frame arrival, subtracted from the host arrival
 # time for cameras without hardware timestamps (t_capture_source = HOST).

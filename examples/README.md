@@ -275,7 +275,7 @@ Every example takes `--source`, so the same script runs on any camera:
 
 | `--source` | What it is |
 |---|---|
-| `mouse` (default) | Simulated camera: a dark blob follows the mouse over the video. Hardware timestamps and frame counter, like the FLIR camera |
+| `mouse` | Simulated camera: a dark blob follows the mouse over the video. Hardware timestamps and frame counter, like the FLIR camera |
 | `synthetic` | Simulated camera: the blob moves on a figure eight by itself (`synthetic:circle`, `synthetic:still`) |
 | `synthetic-host` | Simulated webcam: no hardware timestamps, no frame counter, more arrival jitter |
 | `cv2:0` | A webcam (OpenCV) |
@@ -283,7 +283,8 @@ Every example takes `--source`, so the same script runs on any camera:
 | `replay:PATH` | A recording with its sidecar: original frame IDs and capture times |
 | `aravis:0`, `pyspin:0` | The rig's FLIR camera (needs `ptparadigms/custom_videosources.py`) |
 
-The default is `config.VIDEO_SOURCE` if set, otherwise `mouse`. Set
+The default is `config.VIDEO_SOURCE`: `cv2:0`, the system's default camera, in a new
+`config.py` made from the template. Without that setting, it is `mouse`. Set
 `VIDEO_SOURCE = 'aravis:0'` in the rig's `config.py` and the examples use the camera.
 
 Other emulation pieces:

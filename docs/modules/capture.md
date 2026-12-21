@@ -97,7 +97,7 @@ See the [data reference](../data_reference.md) for the full definitions.
 
 | Where | Name | Effect |
 |---|---|---|
-| `config.py` | `VIDEO_SOURCE` | The default source for the examples and scripts that use `open_source()`, e.g. `'aravis:0'` on the rig, `'mouse'` on a development PC. |
+| `config.py` | `VIDEO_SOURCE` | The default source for the examples and scripts that use `open_source()`, e.g. `'aravis:0'` on the rig. The template sets `'cv2:0'`, the system's default camera; `'mouse'` needs no camera at all. Without this setting, `'mouse'`. |
 | `config.py` | `CAMERA_LATENCY_OFFSET_MS` | Subtracted from the arrival time of HOST frames (default 0). |
 | `config.py` | `CAMERA_INDEX` | The camera the paradigms open. |
 | `open_source(spec, fps=)` | `fps` | Sets a simulated camera's rate, or the rate requested from a real camera. |
