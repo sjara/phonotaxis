@@ -29,7 +29,7 @@ A framework for developing behavioral tasks that use video tracking and sound pl
     * Make a copy of `config_template.py` and call it `config.py`.
     * Edit your config.py file if necessary.
 5. Test the installation:
-    * `python examples/example_gui_minimal.py`
+    * `python examples/old_example_gui_minimal.py`
     * You should see a window with minimal text on it.
 6. For additional examples, see `examples/README.md`.
 
@@ -44,8 +44,8 @@ This section describes how to install only the packages using [uv](https://githu
 ## CONTENTS
 * `phonotaxis`: core modules.
 * `docs`: guides on how to use the modules and build a paradigm (see DOCUMENTATION below).
-* `examples`: example scripts for demonstrating basic features and full tasks/paradigms.
-    * `examples/pipeline`: one example per module of the video pipeline.
+* `examples`: example scripts: one per module of the video pipeline (`ex01_…` to `ex10_…`), and
+   older examples of basic features and small tasks (`old_example_…`).
 * `tests`: unit tests for each module.
 * `devel`: example use of external modules for lower level control of devices (Arduino, sounds, etc),
    useful for development of this package.
@@ -54,13 +54,11 @@ This section describes how to install only the packages using [uv](https://githu
 * **What each module does:**
     * Video pipeline modules (capture, main chain, kinematics, detectors, task logic, events to
       the state machine, sound steering, recording, replay): the section "What each module does"
-      in [`examples/pipeline/README.md`](examples/pipeline/README.md) lists the inputs, the
+      in [`examples/README.md`](examples/README.md) lists the inputs, the
       processing and the outputs of each one, with what every output variable means.
     * Every module and class in `phonotaxis/` also explains itself in its docstring.
 * **How to run the examples:**
-    * [`examples/README.md`](examples/README.md): an index of all examples, from the minimal GUI to
-      small complete tasks.
-    * [`examples/pipeline/README.md`](examples/pipeline/README.md): how to run the pipeline examples,
+    * [`examples/README.md`](examples/README.md): an index of all examples, and how to run them,
       including without a rig on a simulated camera (`--source mouse` or `synthetic`).
     * `python <example>.py --help` shows what an example demonstrates, what to look for, and its
       options.

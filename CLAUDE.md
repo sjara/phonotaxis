@@ -26,12 +26,12 @@ pytest tests/                       # run all unit tests
 pytest tests/test_statemachine.py   # run tests for one module
 pytest tests/ -v                    # verbose
 
-python examples/example_gui_minimal.py   # sanity check the install
+python examples/old_example_gui_minimal.py   # sanity check the install
 ```
 
 `examples/` contains runnable demonstrations of individual features
 (state matrices, Arduino I/O, video tracking, sounds) and of full paradigms;
-see `examples/README.md` for an index. `examples/pipeline/` has one example
+see `examples/README.md` for an index. `examples/ex01_…` to `ex10_…` are one example
 per video-pipeline module; they run without a rig on the simulated camera
 (`--source mouse` / `synthetic`, `phonotaxis/simsources.py`) and
 `tests/test_examples.py` runs them all headless. When adding or changing a
@@ -112,5 +112,5 @@ constants -> sound ID constants -> input/output name lists -> a
 `Paradigm(QMainWindow)` class implementing `__init__`, `start_session`,
 `stop_session`, `prepare_next_trial`, `process_results`, `save_to_file`,
 `closeEvent` -> `if __name__ == '__main__': create_app(Paradigm)`.
-`examples/example_initzone_and_ports.py` is a worked example of a full state
-matrix; `examples/example_gui_minimal.py` is the minimal smoke test for a GUI.
+`examples/old_example_initzone_and_ports.py` is a worked example of a full state
+matrix; `examples/old_example_gui_minimal.py` is the minimal smoke test for a GUI.

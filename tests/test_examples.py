@@ -16,7 +16,7 @@ import sys
 import pytest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-EXAMPLES = os.path.join(HERE, '..', 'examples', 'pipeline')
+EXAMPLES = os.path.join(HERE, '..', 'examples')
 SIM = ['--source', 'synthetic', '--fps', '100']
 
 CASES = {

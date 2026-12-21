@@ -888,7 +888,7 @@ Everything in this guide can be run on a development PC:
 
 `SimulatedCamera(drop_every=N)` skips frames on purpose, to check the drop counters.
 
-**Examples, one module each:** `examples/pipeline/` (see its README) has an example per
+**Examples, one module each:** `examples/` (see its README) has an example per
 module: capture and timestamps, an inline module, kinematics, zones, thresholds, task logic,
 events to the state machine, sound steering, recording and replay. Each states its input and
 output and what to look for, runs on any `--source`, and prints a `RESULT` line that
@@ -1053,5 +1053,5 @@ See also:
 - [`docs/state_matrix_guide.md`](state_matrix_guide.md): event/transition model
 - [`docs/paradigm_guide.md`](paradigm_guide.md): paradigm file structure, task logic
 - [`docs/sound_engine_guide.md`](sound_engine_guide.md): streaming sound engine and steering
-- [`examples/pipeline/`](../examples/pipeline/README.md): one example per pipeline module
-- `examples/`: other runnable demonstrations (`example_video_tracking.py`, `example_initzone_and_ports.py`)
+- [`examples/`](../examples/README.md): one example per pipeline module
+- `examples/`: other runnable demonstrations (`old_example_video_tracking.py`, `old_example_initzone_and_ports.py`)

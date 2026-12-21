@@ -96,7 +96,7 @@ sm.add_state(
 )
 ```
 
-For an example of a full state matrix, see `examples/example_initzone_and_ports.py`.
+For an example of a full state matrix, see `examples/old_example_initzone_and_ports.py`.
 
 
 ### State Parameters Explained
@@ -297,7 +297,7 @@ After resetting, you rebuild only the states needed for the current trial.
 
 ## Example State Matrix Output
 
-When you print a state matrix (using `print(sm)`), you get a formatted table showing the complete structure. Here's an example from `example_initzone_and_ports.py`, with:
+When you print a state matrix (using `print(sm)`), you get a formatted table showing the complete structure. Here's an example from `old_example_initzone_and_ports.py`, with:
 - Six states (one per row, from 0 to 5).
 - One video input (`IZ`) and two arduino inputs (`L`, `R`). This yields a total of 6 input events + 1 timer event.
 - A state timer for each state.
@@ -449,6 +449,6 @@ This creates a complete trial structure where:
 - **Printing**: Use `print(sm)` to view complete state matrix structure
 
 For more examples, see:
-- `examples/example_initzone_and_ports.py`
-- `examples/example_water_on_poke.py`
-- `examples/example_statemachine.py`
+- `examples/old_example_initzone_and_ports.py`
+- `examples/old_example_water_on_poke.py`
+- `examples/old_example_statematrix.py`

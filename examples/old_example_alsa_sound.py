@@ -6,8 +6,8 @@ high sampling rates (e.g. 384 kHz). PortAudio is cross-platform and uses the
 system's default audio stack.
 
 Usage:
-    python example_alsa_sound.py          # uses ALSA (default)
-    python example_alsa_sound.py portaudio  # uses PortAudio
+    python old_example_alsa_sound.py          # uses ALSA (default)
+    python old_example_alsa_sound.py portaudio  # uses PortAudio
 
 Device parameters are read from config.py.
 """
