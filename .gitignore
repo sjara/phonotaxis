@@ -6,8 +6,7 @@ __pycache__/
 # Old code
 old/*
 
-# Implementation plans (for coding agents)
-implementation_plans/
+# Artifacts (for coding agents)
 artifacts/
 
 # Emacs temp files

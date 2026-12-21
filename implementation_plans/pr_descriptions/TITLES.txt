@@ -1,0 +1,18 @@
+phonotaxis (cd ~/src/phonotaxis):
+  01 video/recorder-sessions    base main                       "RecordWorker: capture-time recording sessions and encoder probing"
+  02 docs/claude-md-branch-rule base main                       "CLAUDE.md: never commit directly to main"
+  03 audio/streaming-engine     base main                       "Streaming sound engine with steered sounds and a per-block DAC log"
+  04 video/1-frame-timing       base video/recorder-sessions    "Frame IDs, capture clocks, drop counts and latency probes"
+  05 video/2-main-chain         base video/1-frame-timing       "Main chain, async connections, frame log, throttled display and replay"
+  06 video/3-observation-task   base video/2-main-chain         "Observations, kinematics, detectors, task logic and event routing"
+  07 video/4-outputs            base video/3-observation-task   "Events and control that bypass the GUI: source times, control thread, outputs"
+  08 examples/pipeline-modules base video/4-outputs         "Pipeline examples, one per module, and emulation without a rig"
+  09 fix/measured-fps-gui-stalls base examples/pipeline-modules "Follow the measured frame rate; keep the GUI thread free"
+  10 video/tracking-rate        base fix/measured-fps-gui-stalls "Tracking slower than the camera; crop each frame around its own centroid"
+
+ptparadigms (cd ~/src/ptparadigms):
+  01 video/1-frame-timing       base rza_ptparadigms            "Hardware timestamps and frame IDs from Aravis and PySpin sources"
+  02 video/3-observation-task   base video/1-frame-timing       "Locomotion paradigm on shared kinematics and LocomotionTask"
+  03 video/4-outputs            base video/3-observation-task   "Locomotion paradigm: streaming sound, optional control thread"
+  04 fix/resulting-frame-rate   base video/4-outputs            "FLIR sources: report the delivered frame rate; reset chunk mode"
+  05 loco/tracking-rate-crop    base fix/resulting-frame-rate   "Locomotion: tracking rate separate from the camera; 480x480 crop video"
